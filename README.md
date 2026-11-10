@@ -1,130 +1,201 @@
-# Firmware Robot SCARA — STM32F411 Black Pill (baremetal)
+# Firmware Robot SCARA v3 — STM32F411 Black Pill (bare-metal)
 
 Proyecto Final Integrador — Sistemas Embebidos — Ing. Mecatrónica UNER.
 Integrantes: Aquino Diego · Leandro Meolans.
 
-Firmware 100 % baremetal (CMSIS + registros, sin HAL ni RTOS) para un brazo SCARA de 2 articulaciones
-rotacionales + eje Z + gripper. Se desarrolla por etapas (E0…E7); cada una se valida antes de seguir.
+Firmware bare-metal (CMSIS + registros, sin HAL ni RTOS). Todo el código propio vive en `Src/main.c`, con
+comentarios Doxygen. Se arma de a poco: cada periférico se agrega y se valida en la placa antes de seguir.
 
 ## Estado
 
-| Etapa | Contenido | Estado |
+| Paso | Contenido | Estado |
 |---|---|---|
-| E0 | Reloj 96 MHz, SysTick, LED PC13 | LED a 1 Hz validado en la placa |
-| E1 | `config.h`, cinemática, planificador, parser + tests | tests en PC OK (mecánica nueva: codo recto en 180° de servo) |
-| E2 | UART + consola microrl: `HELP`, `STATUS`, `SPEED`, `ACCEL` | consola y comandos validados en la placa |
-| E4a | I2C + AS5600: `ANGLE`, `RAW`, `I2CSCAN` (adelantado, para que E3 arranque desde la posición medida) | test en PC OK; **falta validar en la placa y calibrar** |
-| E3 | PWM + servos: `PULSE`, `JOINT` | pendiente (necesita la calibración de E4a) |
-| E4b…E7 | `CALIB`, `MOVE`, repetibilidad, Z | pendiente |
+| 0 | Reloj a 100 MHz (máximo del F411): HSE 25 MHz → PLL, APB1 50 MHz, APB2 100 MHz | compila; falta probar en la placa |
+| 1 | Consola microrl por USART1 a 115200 8N1 con el ESP32-S3: comandos `help` y `led` | compila; falta probar con el ESP32-S3 |
+| 2 | PWM de 50 Hz para los tres servos (TIM3, TIM4), apagados al arrancar; comando `servo` | compila; falta probar con los servos |
+| 3 | I2C1 e I2C2 a 100 kHz con los encoders AS5600; comando `pote` | compila; falta probar con los sensores |
+| 4 | Finales de carrera NC en PB12 (hombro) y PB13 (codo) con pull-up e interrupción EXTI; al pulsarse ponen el cero del encoder; comando `fin` | compila; falta probar |
+| 5 | Ángulos positivos desde el final de carrera; lazo angular por eje con rampa y alarma; comando `lazo` | compila; falta probar |
 
-Mecánica cargada en `app/config.h`: L1 = L2 = 200 mm; hombro θ1 ∈ [−90°, +90°]; codo θ2 ∈ [0°, 152°]
-(se pliega en sentido antihorario; el servo se monta con su 0° en el tope de plegado y el ángulo de servo con el
-brazo recto se mide en E3); radio operativo de 100 a 395 mm. Los valores del codo son provisorios hasta E3.
+## Consola (microrl)
+
+Misma librería microrl que el firmware ScadaRobot del ESP32-S3. Cada línea terminada en Enter (`\r`)
+se ejecuta como comando; la placa hace eco de lo que recibe y muestra el prompt `STM32> `.
+
+| Comando | Respuesta |
+|---|---|
+| `help` | lista de comandos |
+| `led on` / `led off` | prende o apaga el LED de PC13 y responde `led=on` / `led=off` |
+| `led` | estado del LED: `led=on` / `led=off` |
+| `servo` | una línea por servo: `hombro=90 (pulso 500-2500 us)` o `hombro=off (...)` |
+| `servo <nombre> <0..180>` | activa el PWM y lleva el servo a ese ángulo: `hombro=90 (1500 us)` |
+| `servo <nombre> off` | apaga el PWM (el servo queda suelto): `hombro=off` |
+| `servo hz <50..330>` | frecuencia del PWM de los tres servos (de fábrica 50 Hz); el ancho del pulso no cambia |
+| `servo <nombre> pulso <min> <max>` | pulso en µs para 0° y 180° (400 a 2600): `hombro: pulso 500-2500 us` |
+| `pote` | una línea por encoder: `hombro: raw=1234 angulo=-12.3 iman=OK` |
+| `pote live` | cada 100 ms una línea con los dos ángulos (`hombro=-12.3 OK   codo=45.2 OK`); cualquier tecla corta |
+| `pote cero <hombro\|codo>` | la posición actual de ese encoder pasa a ser 0°: `hombro: cero en raw=1234` |
+| `i2c` | diagnóstico por bus: `I2C2: SCL=1 SDA=1 BUSY=0 responde: 0x36` |
+| `fin` | estado de los finales de carrera: `hombro=libre codo=pulsado` |
+| `lazo` | estado de los lazos: `hombro: on objetivo=45.0 ref=30.1 medido=29.8 servo=97.3 vel=10` |
+| `lazo <hombro\|codo> <3..170>` | lleva la articulación a ese ángulo en rampa, con el encoder (0 es el final) |
+| `lazo <hombro\|codo> off` | apaga el lazo; el servo queda quieto donde está |
+| `lazo <hombro\|codo> vel <1..60>` | velocidad máxima en grados/s (de fábrica 10) |
+| `lazo <hombro\|codo> acel <1..200>` | aceleración y frenado de la rampa en grados/s² (de fábrica 20) |
+| `lazo <hombro\|codo> k <0..20>` | corrección lenta, % del error por ciclo (de fábrica 2) |
+| `lazo <hombro\|codo> p <0..30>` | proporcional en décimas de grado por grado de error (de fábrica 10) |
+| `lazo <hombro\|codo> juego <0..50>` | juego a compensar en décimas de grado (hombro 30 = 3°, codo 27 = 2,7°) |
+| `lazo <hombro\|codo> dither <0..20>` | vibración contra el rozamiento, en décimas (de fábrica 0) |
+| `lazo log on\|off` | cada 20 ms, por cada lazo activo: `L,eje,ms,objetivo,ref,medido,servo,comp,integ` (centésimas de grado; eje 0 = hombro, 1 = codo) |
+
+Los errores se responden con una línea que empieza con `ERROR:`.
+
+### Servos
+
+| Nombre | Pin | Canal |
+|---|---|---|
+| `hombro` | PA6 | TIM3_CH1 |
+| `codo` | PA7 | TIM3_CH2 |
+| `gripper` | PB6 | TIM4_CH1 |
+
+- PWM de 50 Hz (período de 20 ms) con resolución de 1 µs.
+- Al arrancar los tres PWM están apagados: cada servo empieza a recibir pulsos cuando se le da un ángulo.
+- El ángulo de hombro y codo crece al **alejarse de su final de carrera**, igual que el encoder (el final del
+  hombro está del lado horario; el del codo, del lado antihorario). De fábrica el codo está invertido
+  (0° = `max`, 180° = `min`); hombro y gripper van directos.
+- `servo <nombre> invertir` da vuelta el sentido sin recompilar (con el servo apagado); `servo` muestra
+  `directo` o `invertido`. Se pierde al reiniciar: cuando quede bien, se fija en el código.
+- Pulso = `min + (max − min) × ángulo / 180` (si está invertido, con `180 − ángulo`). De fábrica 500–2500 µs para los tres; la calibración se pierde
+  al reiniciar (todavía no se guarda en flash).
+
+### Encoders AS5600
+
+| Nombre | Bus | Pines |
+|---|---|---|
+| `hombro` | I2C1 | PB8 SCL, PB9 SDA |
+| `codo` | I2C2 | PB10 SCL, PB3 SDA |
+
+- I2C a 100 kHz, dirección `0x36`. Se leen de una vez STATUS (`0x0B`) y RAW ANGLE (`0x0C`–`0x0D`).
+- `raw` va de 0 a 4095 (una vuelta) y es la lectura absoluta del sensor.
+- `angulo` es relativo al cero de cada encoder, de −180,0° a +179,9°, con una décima. El cero se fija con
+  `pote cero <nombre>`; mientras no se fije, el cero es raw = 0. Se pierde al reiniciar (todavía no se guarda
+  en flash).
+- `iman`: `OK`, `DEBIL` (imán lejos), `FUERTE` (imán muy cerca) o `NO` (no detecta imán). La distancia
+  recomendada entre imán y sensor es de 0,5 a 3 mm.
+- Si un sensor no contesta, su línea dice `ERROR: no responde` y la consola sigue funcionando.
+- `ERROR` es siempre un problema de comunicación (cables, alimentación), no del imán: con el imán mal
+  puesto la lectura llega igual y lo indica `iman=`.
+- Si un falso contacto deja el bus trabado (el sensor sosteniendo SDA en bajo, error de bus o arbitraje
+  perdido), la próxima lectura lo recupera sola: da hasta 9 pulsos de reloj por GPIO, genera un STOP y
+  reinicia el I2C. Si después de reconectar sigue en `ERROR`, el problema es físico.
+
+### Finales de carrera
+
+| Nombre | Pin |
+|---|---|
+| `hombro` | PB12 |
+| `codo` | PB13 |
+
+- Interruptor normal cerrado entre el pin y GND, con el pull-up interno activado.
+- Libre: el contacto cierra a GND y el pin lee 0. Pulsado (o cable cortado): el contacto abre y el pull-up
+  lleva el pin a 1. Un cable cortado se ve como pulsado, que es lo seguro.
+- Por interrupción: EXTI12 (PB12) y EXTI13 (PB13) en los dos flancos. La interrupción solo anota el flanco
+  y el instante; el loop espera 20 ms sin flancos (antirrebote), lee el pin y actúa.
+- La lectura del AS5600 se hace en el loop, nunca en la interrupción: así el I2C se usa desde un solo lugar
+  y una lectura no puede cortar a otra a la mitad.
+- Si un final ya está pulsado al encender, a los 20 ms pone el cero igual.
+- Al pulsarse, la posición actual del encoder de esa articulación pasa a ser el cero (igual que
+  `pote cero`) y la consola avisa `fin hombro: cero en raw=1234`. Funciona también durante `pote live`.
+  Si el lazo de ese eje estaba activo, se detiene.
+- **Parada de emergencia:** si un final que estaba libre aparece pulsado 3 ms seguidos con algún PWM andando, el
+  SysTick corta en el acto los PWM de los tres servos; después el loop apaga los lazos y avisa
+  `PARADA DE EMERGENCIA: final del hombro; PWM apagados`. Se vuelve a arrancar con `servo <nombre> <angulo>`.
+  Los rebotes al soltar el final no la disparan, y con los PWM apagados pulsar un final a mano solo pone el
+  cero. Un cable cortado también la dispara. Los 3 ms filtran pulsos de ruido: a 15°/s la corriente del servo
+  generó un pulso en el final del hombro que paraba todo sin que el final se tocara.
+
+### Convención de ángulos
+
+Eslabones de 20 cm. Hombro y codo valen 0 en su final de carrera y crecen positivos al alejarse:
+
+| Eje | Sale del final girando | Lectura del AS5600 | Servo (crece en sentido) |
+|---|---|---|---|
+| hombro | antihorario | ya positiva (signo +1) | alejándose del final (pulso directo) |
+| codo | horario | invertida en el código (signo −1) | alejándose del final (invertido en el código) |
+
+**Montaje:** con el brazo apoyado en su final (0°), los dos servos van en **5**. Al alejarse del final los dos
+suben (5 → 175): cubren 0 a 170° del eje con 5° de margen en cada punta. Procedimiento: sin el horn puesto,
+`servo hombro 5` (o `servo codo 5`),
+apoyar el eslabón en el final y encastrar el horn en el diente más cercano. No hace falta exactitud: el lazo
+mide con el encoder y arranca desde donde esté.
+
+### Lazo angular
+
+- Se prueba de a un eje. Antes hace falta el cero (llevar el eje a su final de carrera, o `pote cero`) y el
+  servo activo (`servo hombro 90`); el lazo arranca desde donde está el brazo, sin saltos. Sin cero, el
+  recorrido podría cruzar −180/+180 y la medición saltaría 360°.
+- Sentidos probados en el brazo: de 90 a 100 los dos servos se alejan del final y el encoder sube ~10°
+  (relación servo–eje ≈ 1:1).
+- Cada 20 ms: la referencia `ref` va hacia el objetivo con perfil trapezoidal: acelera a `acel` grados/s² hasta
+  `vel` grados/s y frena a `acel` para llegar justo (de fábrica 20°/s² y 10°/s: medio segundo para arrancar y
+  2,5° de frenado). Así el brazo pesado no arranca ni frena de golpe. El servo se manda a `base + ref + comp + integ + prop + dither`:
+  - `base`: diferencia servo–brazo al arrancar (montaje del horn).
+  - `comp`: compensación del juego, `+juego` al subir y `−juego` al bajar. Al cambiar de sentido avanza lo mismo
+    que la referencia en cada ciclo, así la toma del juego también acelera y frena con la rampa.
+  - `integ`: corrección lenta, `k` % del error por ciclo, con zona muerta de 0,3° y limitada a ±3°.
+  - `prop`: `p`/10 × error, limitado a ±3°: si el brazo se queda atrás, el servo se adelanta y empuja más fuerte.
+  - `dither`: vibración opcional en ciclos alternados contra el rozamiento estático.
+- Medido en el hombro (prueba 30° → 60° → 30° a 5°/s, versión anterior): el brazo se movía a saltos (55 % de los
+  ciclos quieto, atascos de hasta 0,8 s), el servo iba ~2° por delante al subir y ~2° por detrás al bajar
+  (juego), y la corrección del 10 % se acumulaba durante los atascos y lo soltaba de golpe (sobrepaso de 1,7°;
+  a 15°/s disparó la alarma por un salto de 1,1° en 20 ms). Por eso la versión actual sigue la rampa directo,
+  compensa el juego y corrige lento y limitado.
+- Pruebas por software en el hombro (30° → 60° → 30° a 5°/s, juego 3°): con PWM a 100 o 200 Hz el brazo siguió
+  quieto ~41 % de la rampa, igual que a 50 Hz; con dither de 1°, 39 %. Con `p` 10 el error rms bajó de 1,03° a
+  0,78° (con `p` 20 no mejoró). Con `p` 10: 42 % quieto a 5°/s, 31 % a 10°/s y 26 % a 15°/s. Los tirones que
+  quedan (0,3–0,6° de golpe) los hace el servo contra el rozamiento del brazo, adentro de su propio control.
+- Rampa con aceleración (hombro, 15°/s, 20°/s²): el pico de velocidad al arrancar bajó de 47 a 17°/s y el mayor
+  salto de 1,0° a 0,5°. Con 10°/s², a 10°/s, el arranque se trabó 0,6 s (va tan lento que el rozamiento lo
+  frena): 20°/s² anda mejor.
+- Con la toma del juego al ritmo de la rampa (15°/s, 20°/s²), el arranque con cambio de sentido bajó de 35 a
+  13°/s, las llegadas quedaron en 15–19°/s y el mayor salto en 20 ms en 0,5°.
+- Codo (30° → 60° → 30°): sin compensar, servo − encoder da +5,3° subiendo y −0,1° bajando, o sea 5,4° de
+  histéresis: juego 2,7°. Sin juego, k ni p el error rms fue 2,82° y se quedó 2° corto; con juego 2,7°, k 2 y
+  p 10 a 10°/s bajó a 0,83°, sobrepaso ≤ 1,1° y mayor salto 0,8°. A 15°/s quedó parecido (rms 0,95°,
+  atasco más largo 680 ms contra 480 ms), así que queda 10°/s de fábrica.
+- Sin alarma en el lazo: la vigila el operador con la fuente. Si el encoder no contesta en un ciclo, el servo se
+  queda donde está hasta la lectura siguiente. La parada por final de carrera sigue activa.
+- En cada cambio de sentido la corrección lenta (`integ`) vuelve a 0.
+- Mientras el lazo maneja un servo, `servo <nombre> <angulo>` da error; `servo <nombre> off` apaga los dos.
+
+Conexión con el ESP32-S3 (lógica de 3,3 V en ambos): TX del ESP → PA10, RX del ESP ← PA9, GND común.
+
+## Pinout
+
+| Función | Pines |
+|---|---|
+| Consola (USART1) | PA9 TX, PA10 RX |
+| Servo hombro MG996R | PA6 (TIM3_CH1) |
+| Servo codo MG996R | PA7 (TIM3_CH2) |
+| Servo gripper MG90S | PB6 (TIM4_CH1) |
+| AS5600 #1 hombro (I2C1) | PB8 SCL, PB9 SDA |
+| AS5600 #2 codo (I2C2) | PB10 SCL, PB3 SDA (AF9) |
+| L298N motor A | PA0 ENA (TIM2_CH1), PA2 IN1, PA3 IN2 |
+| L298N motor B | PA1 ENB (TIM2_CH2), PA4 IN3, PA5 IN4 |
+| Encoder óptico motor A | PB4 (EXTI4) |
+| Encoder óptico motor B | PB5 (EXTI9_5) |
+| Final de carrera hombro / codo (NC a GND) | PB12 / PB13 (pull-up interno) |
+| VL53L0X (fuera de alcance por ahora) | PB8/PB9 (compartido con I2C1), PA8 XSHUT |
+| LED de estado | PC13 (activo en bajo) |
+
+Alimentación: 3V3 para AS5600, VL53L0X y encoders ópticos; GND común a todo.
 
 ## Carpetas
 
-- `app/` — aplicación. `cinematica`, `planificador`, `parser` y `config.h` son el **núcleo portable** (sin hardware).
-- `drivers/` — periféricos por registros (CMSIS, sin HAL).
-- `lib/microrl/` — microrl 1.5.1 adaptado: `config.h` renombrado a `microrl_config.h`, sin `#define true/false`,
-  prompt `SCARA> `, salida con CR+LF. `microrl.c` sin cambios.
+- `Src/` — `main.c` (aplicación), microrl (`microrl.c`, `microrl.h`, `microrl_config.h`, copiada de ScadaRobot) y los stubs de newlib de CubeIDE (`syscalls.c`, `sysmem.c`).
+- `Startup/` — startup y tabla de vectores.
 - `cmsis/` — headers CMSIS y `system_stm32f4xx.c` del paquete ST (STM32Cube_FW_F4 V1.28.3), sin modificar.
-- `Startup/`, `Src/` — startup, y stubs de newlib (`syscalls.c`, `sysmem.c`) de CubeIDE.
-- `tests/` — tests en PC y `sim_move` (excluida del build de CubeIDE).
 
-## Compilar el firmware
+## Compilar
 
 STM32CubeIDE: *File → Open Projects from File System* → esta carpeta → *Build*.
-El `.cproject` ya tiene las carpetas `app/`, `drivers/`, `cmsis/`, `lib/`, el símbolo `STM32F411xE`, float ABI *hard*,
-`-Wextra` y *Use float with printf from newlib-nano* (necesario para que `STATUS` muestre los números).
-
-## Tests en PC
-
-Necesitan `gcc` y `make` en el PATH (p. ej. el MinGW de Qt y el `make` de CubeIDE), desde Git Bash:
-
-```sh
-cd tests
-make test                                   # cinemática, planificador, parser y consola
-make sim
-./sim_move 300 -100 300 100 > recta.csv     # x0 y0 xf yf [speed] [accel] [t_stop_ms]
-./sim_move J 0 0 300 100 > desde_home.csv   # partiendo de una postura articular (q1 q2)
-```
-
-`sim_move` imprime por `stderr` el resumen (duración, velocidad articular máxima, desviación de la recta) y por
-`stdout` el CSV: `t_ms, s_mm, v_mm_s, x_cmd, y_cmd, q1_deg, q2_deg, w1_dps, w2_dps, desv_mm`.
-
-## Prueba pendiente en la placa: encoders AS5600 (E4a)
-
-Las pruebas de E0 (reloj y LED) y E2 (consola) ya pasaron; esta es la única pendiente.
-
-**Con los servos sin alimentar** (fuente de servos apagada): en esta etapa las juntas se mueven a mano.
-
-- Consola: adaptador USB-serie de 3,3 V, TX del adaptador → PA10, RX → PA9, GND común; 115200 8N1.
-- Encoders: AS5600 del hombro en I2C1 (PB8 SCL, PB9 SDA); AS5600 del codo en I2C2 (PB10 SCL, PB3 SDA); 3,3 V y GND.
-
-### 1. Comunicación
-
-1. `I2CSCAN` → `OK i2c1=0x36 i2c2=0x36`.
-   `ninguno` = el sensor no contesta (alimentación, SCL/SDA cruzados). `BUS_ERROR` = línea en corto o sin pull-ups.
-2. `RAW` → `OK raw1=<0..4095> iman1=OK raw2=<0..4095> iman2=OK`.
-   `DEBIL` = imán lejos; `FUERTE` = imán muy cerca; `AUSENTE` = sin imán. Ajustar la distancia (0,5 a 3 mm) hasta `OK`.
-3. Ruido: con el brazo quieto, repetir `RAW` 10 veces (flecha arriba + Enter), o usar `RAW LIVE`
-   (repite una línea cada 150 ms hasta que se aprieta cualquier tecla; bloquea el loop principal,
-   no usar con los servos alimentados). Cada lectura no debe moverse más de ±3 cuentas (0,3°).
-   Anotar mínimo y máximo de cada una.
-4. Girar cada junta a mano de tope a tope con `RAW LIVE`: la lectura debe cambiar de forma continua
-   (el paso de 4095 a 0 es normal).
-5. `STATUS` → `enc1=OK enc2=OK` y `tick_max_ms` en 20 o 21.
-
-### 2. Calibración a mano
-
-No hacen falta finales de carrera: el AS5600 es absoluto, así que el cero se fija una sola vez y queda
-guardado en `config.h` (no hay que buscar referencia en cada encendido).
-
-Usar `ANGLE`, que responde `OK enc1=<grados> q1=<grados> enc2=<grados> q2=<grados>`.
-`enc` es la lectura del sensor (0 a 360); `q` es el ángulo de junta, que recién vale después de calibrar.
-
-La precisión del cero depende de qué tan bien se alinee el brazo en el paso (a): cada grado de error ahí
-corre la pinza unos 7 mm con el brazo extendido. Conviene marcar en la mesa una línea recta desde el eje del
-hombro hacia el frente y alinear contra ella los dos eslabones (o apoyar una regla a lo largo del brazo).
-
-Esta calibración es la de los **encoders**. La de los **servos** (qué pulso corresponde a cada ángulo) se hace
-en E3, moviéndolos despacio y usando los encoders ya calibrados como referencia. Ahí se mide también en qué
-ángulo de servo queda el codo completamente extendido (el servo se monta con su 0° en el tope de plegado).
-
-Hacer esta calibración con el montaje mecánico **ya definitivo**: si después se desarma una junta y el imán del
-AS5600 gira o se corre respecto del sensor, hay que repetirla. Reposicionar solo el brazo (horn) del servo, sin
-tocar el imán, no la afecta.
-
-| Paso | Postura (mirando el brazo desde arriba) | Anotar |
-|---|---|---|
-| a | Brazo recto y apuntando al frente (+X) | `enc1` = ______ `enc2` = ______ |
-| b | Desde (a), girar solo el hombro unos 45° hacia la **izquierda** (antihorario) | `enc1` = ______ |
-| c | Volver a (a) y plegar solo el codo unos 45° (se pliega en sentido antihorario) | `enc2` = ______ |
-
-En (b) y (c) el giro es **a ojo**: solo sirve para ver si la lectura sube o baja, no importa si son 30° o 60°.
-El único paso que pide precisión es el (a).
-
-Con eso, editar `app/config.h`:
-
-- `ENC1_ZERO_DEG` = `enc1` del paso (a). `ENC2_ZERO_DEG` = `enc2` del paso (a).
-- `ENC1_SIGN` = `1.0f` si `enc1` **aumentó** de (a) a (b); `(-1.0f)` si bajó.
-- `ENC2_SIGN` = `1.0f` si `enc2` **aumentó** de (a) a (c); `(-1.0f)` si bajó.
-- Si la lectura cruzó el 0/360 entre dos pasos (p. ej. de 350 a 35), cuenta como aumento.
-
-### 3. Verificación (después de recompilar con los valores nuevos)
-
-| Postura | `ANGLE` debe dar | Medido |
-|---|---|---|
-| Brazo recto al frente | `q1` ≈ 0, `q2` ≈ 0 (±1°) | `q1` = ____ `q2` = ____ |
-| Hombro 90° a la izquierda | `q1` ≈ +90 | `q1` = ____ |
-| Hombro contra el tope izquierdo | — | `q1` = ____ |
-| Hombro contra el tope derecho | negativo | `q1` = ____ |
-| Codo plegado hasta que choca la pinza | positivo, cerca de 150 | `q2` = ____ |
-
-Las tres últimas filas son los topes mecánicos reales: con ellas se ajustan los límites de `config.h` antes de mover servos.
-
-## Qué reportar
-
-1. **Comunicación:** lo que respondieron `I2CSCAN`, `RAW` y `STATUS`, y el mínimo y máximo de cuentas del paso de ruido.
-2. **Calibración:** las tablas de calibración y de verificación completas.
-3. Cualquier paso que no dio lo esperado, con lo que apareció en la consola.
