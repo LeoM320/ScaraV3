@@ -17,6 +17,7 @@ comentarios Doxygen. Se arma de a poco: cada periférico se agrega y se valida e
 | 4 | Finales de carrera NC en PB12 (hombro) y PB13 (codo) con pull-up e interrupción EXTI; al pulsarse ponen el cero del encoder; comando `fin` | compila; falta probar |
 | 5 | Ángulos positivos desde el final de carrera; lazo angular por eje con rampa; comando `lazo` | probado en el brazo |
 | 6 | Homing automático (`homing`) y movimiento conjunto de los dos ejes (`mover`) | probado en el brazo |
+| 7 | Relación absoluta servo–eje medida, ceros guardados en el código, encendido de los servos sin saltos; p y k ajustados | probado en el brazo |
 
 ## Consola (microrl)
 
@@ -39,17 +40,17 @@ se ejecuta como comando; la placa hace eco de lo que recibe y muestra el prompt 
 | `i2c` | diagnóstico por bus: `I2C2: SCL=1 SDA=1 BUSY=0 responde: 0x36` |
 | `fin` | estado de los finales de carrera: `hombro=libre codo=pulsado` |
 | `lazo` | estado de los lazos: `hombro: on objetivo=45.0 ref=30.1 medido=29.8 servo=97.3 vel=10` |
-| `lazo <hombro\|codo> <3..170>` | lleva la articulación a ese ángulo en rampa, con el encoder (0 es el final) |
+| `lazo <hombro\|codo> <3..max>` | lleva la articulación a ese ángulo en rampa, con el encoder (0 es el final; máximo: hombro 145, codo 170). Si el servo está apagado, lo enciende donde está el brazo |
 | `lazo <hombro\|codo> off` | apaga el lazo; el servo queda quieto donde está |
 | `lazo <hombro\|codo> vel <1..60>` | velocidad máxima en grados/s (de fábrica 10) |
 | `lazo <hombro\|codo> acel <1..200>` | aceleración y frenado de la rampa en grados/s² (de fábrica 20) |
-| `lazo <hombro\|codo> k <0..20>` | corrección lenta, % del error por ciclo (de fábrica 2) |
+| `lazo <hombro\|codo> k <0..20>` | corrección lenta, % del error por ciclo (de fábrica 10) |
 | `lazo <hombro\|codo> p <0..30>` | proporcional en décimas de grado por grado de error (de fábrica 10) |
-| `lazo <hombro\|codo> juego <0..50>` | juego a compensar en décimas de grado (hombro 30 = 3°, codo 27 = 2,7°) |
+| `lazo <hombro\|codo> juego <0..50>` | juego a compensar en décimas de grado de servo (hombro 10 = 1°, codo 12 = 1,2°) |
 | `lazo <hombro\|codo> dither <0..20>` | vibración contra el rozamiento, en décimas (de fábrica 0) |
 | `lazo log on\|off` | cada 20 ms, por cada lazo activo: `L,eje,ms,objetivo,ref,medido,servo,comp,integ` (centésimas de grado; eje 0 = hombro, 1 = codo) |
-| `mover <hombro> <codo>` | los dos ejes a la vez (3..170), llegando juntos: `mover: hombro 5.9 -> 60, codo 4.9 -> 30, llegan en 5.9 s` |
-| `homing` / `homing <hombro\|codo>` | busca el final, pone el cero y deja el eje en 5° con el lazo activo |
+| `mover <hombro> <codo>` | los dos ejes a la vez (3..145 y 3..170), llegando juntos: `mover: hombro 5.9 -> 60, codo 4.9 -> 30, llegan en 5.9 s` |
+| `homing` / `homing <hombro\|codo>` | busca el final, pone el cero y deja el eje en 5° con el lazo activo (no hace falta al arrancar: los ceros están guardados) |
 | `homing off` | corta el homing; los servos quedan donde están |
 
 Los errores se responden con una línea que empieza con `ERROR:`.
@@ -69,8 +70,10 @@ Los errores se responden con una línea que empieza con `ERROR:`.
   (0° = `max`, 180° = `min`); hombro y gripper van directos.
 - `servo <nombre> invertir` da vuelta el sentido sin recompilar (con el servo apagado); `servo` muestra
   `directo` o `invertido`. Se pierde al reiniciar: cuando quede bien, se fija en el código.
-- Pulso = `min + (max − min) × ángulo / 180` (si está invertido, con `180 − ángulo`). De fábrica 440–2500 µs el hombro (con 500 µs el homing se quedaba a 0,6° del final) y 500–2500 µs codo y gripper; la calibración se pierde
-  al reiniciar (todavía no se guarda en flash).
+- Pulso = `min + (max − min) × ángulo / 180` (si está invertido, con `180 − ángulo`). De fábrica: hombro 400–2500 µs, codo 500–2560 µs y gripper
+  500–2500 µs. Los pulsos de hombro y codo están ampliados para que el homing llegue al final con margen (con
+  440 µs el hombro llegaba a servo 0 sin tocarlo; con 2500 µs el codo necesitaba servo −1,4). Lo que se cambie
+  con `servo <nombre> pulso` se pierde al reiniciar, y cambia la relación servo–eje medida.
 
 ### Encoders AS5600
 
@@ -81,9 +84,9 @@ Los errores se responden con una línea que empieza con `ERROR:`.
 
 - I2C a 100 kHz, dirección `0x36`. Se leen de una vez STATUS (`0x0B`) y RAW ANGLE (`0x0C`–`0x0D`).
 - `raw` va de 0 a 4095 (una vuelta) y es la lectura absoluta del sensor.
-- `angulo` es relativo al cero de cada encoder, de −180,0° a +179,9°, con una décima. El cero se fija con
-  `pote cero <nombre>`; mientras no se fije, el cero es raw = 0. Se pierde al reiniciar (todavía no se guarda
-  en flash).
+- `angulo` es relativo al cero de cada encoder, de −180,0° a +179,9°, con una décima. Los ceros están
+  guardados en el código (`pote_cero`: hombro 1900, codo 2144, medidos con homing). `homing` o
+  `pote cero <nombre>` los cambian hasta el próximo reinicio.
 - `iman`: `OK`, `DEBIL` (imán lejos), `FUERTE` (imán muy cerca) o `NO` (no detecta imán). La distancia
   recomendada entre imán y sensor es de 0,5 a 3 mm.
 - Si un sensor no contesta, su línea dice `ERROR: no responde` y la consola sigue funcionando.
@@ -107,15 +110,14 @@ Los errores se responden con una línea que empieza con `ERROR:`.
   y el instante; el loop espera 20 ms sin flancos (antirrebote), lee el pin y actúa.
 - La lectura del AS5600 se hace en el loop, nunca en la interrupción: así el I2C se usa desde un solo lugar
   y una lectura no puede cortar a otra a la mitad.
-- Si un final ya está pulsado al encender, a los 20 ms pone el cero igual.
-- Al pulsarse, la posición actual del encoder de esa articulación pasa a ser el cero (igual que
-  `pote cero`) y la consola avisa `fin hombro: cero en raw=1234`. Funciona también durante `pote live`.
-  Si el lazo de ese eje estaba activo, se detiene.
+- Durante el homing, al pulsarse, la posición actual del encoder pasa a ser el cero y la consola avisa
+  `fin hombro: cero en raw=1234`. Fuera del homing solo avisa `fin hombro: pulsado`: los ceros están
+  guardados y un falso contacto los corría (pasó dos veces, con el hombro a 138° y a 152°).
 - **Parada de emergencia:** si un final que estaba libre aparece pulsado 3 ms seguidos con algún PWM andando, el
   SysTick corta en el acto los PWM de los tres servos; después el loop apaga los lazos y avisa
-  `PARADA DE EMERGENCIA: final del hombro; PWM apagados`. Se vuelve a arrancar con `servo <nombre> <angulo>`.
-  Los rebotes al soltar el final no la disparan, y con los PWM apagados pulsar un final a mano solo pone el
-  cero. Un cable cortado también la dispara. Los 3 ms filtran pulsos de ruido: a 15°/s la corriente del servo
+  `PARADA DE EMERGENCIA: final del hombro; PWM apagados`. `lazo`, `mover` u `homing` vuelven a encender los
+  servos donde quedó el brazo. Los rebotes al soltar el final no la disparan, y con los PWM apagados pulsar un
+  final a mano solo avisa. Un cable cortado también la dispara. Los 3 ms filtran pulsos de ruido: a 15°/s la corriente del servo
   generó un pulso en el final del hombro que paraba todo sin que el final se tocara.
 
 ### Convención de ángulos
@@ -127,24 +129,40 @@ Eslabones de 20 cm. Hombro y codo valen 0 en su final de carrera y crecen positi
 | hombro | antihorario | ya positiva (signo +1) | alejándose del final (pulso directo) |
 | codo | horario | invertida en el código (signo −1) | alejándose del final (invertido en el código) |
 
-**Montaje:** con el brazo apoyado en su final (0°), los dos servos van en **5**. Al alejarse del final los dos
-suben (5 → 175): cubren 0 a 170° del eje con 5° de margen en cada punta. Procedimiento: sin el horn puesto,
-`servo hombro 5` (o `servo codo 5`),
-apoyar el eslabón en el final y encastrar el horn en el diente más cercano. No hace falta exactitud: el lazo
-mide con el encoder y arranca desde donde esté.
+**Montaje:** los servos quedan fijos a los ejes. Si se desarma uno, hay que volver a medir su relación y su
+cero (ver *Relación absoluta*).
+
+### Relación absoluta
+
+Con los servos fijos a los ejes y los encoders absolutos, el servo que corresponde a cada ángulo es siempre el
+mismo. Se midió con un barrido sin corrección (`k 0`, `p 0`, `juego 0`, 10°/s, de 10° a 140–150° y vuelta),
+ajustando `servo = g × ángulo + b ± juego` por cuadrados mínimos:
+
+| Eje | g | b | Juego del barrido | Residuo rms | Servo en el final (bajando / subiendo) | Servo para 180° | Cero (raw) |
+|---|---|---|---|---|---|---|---|
+| hombro | 0,9396 | 5,06° | 3,40° | 0,99° | 1,7 / 8,5 | 177,6 | 1900 |
+| codo | 0,9483 | 7,44° | 2,79° | 0,71° | 4,6 / 10,2 | 180,9 | 2144 |
+
+- Al arrancar no hace falta homing: los ceros están en el código y el ángulo sale del encoder.
+- Si el servo está apagado, `lazo`, `mover` y `homing` lo encienden en `b + g × ángulo` (en el medio del
+  juego): el servo recorre como mucho el juego sin arrastrar el eje. Probado: hombro en 9,0° → servo 13,5;
+  codo en 125° → servo 125,9; ninguno de los dos se movió.
+- Al arrancar el lazo, la compensación de juego y la corrección lenta se calculan desde el servo actual
+  (cuánto se aparta del modelo), así el primer comando es el mismo servo. Reemplaza al "retomar" anterior.
+- Máximos: hombro 145° (a ~152° el brazo pisa su final de carrera; revisar el cable), codo 170° (servo
+  ~171°, con lugar para la corrección antes de 180).
+- Si se cambia el pulso de un servo o se desarma un eje, hay que repetir el barrido y el homing y copiar
+  `b`, `g` y `pote_cero` en el código.
 
 ### Lazo angular
 
-- Se prueba de a un eje. Antes hace falta el cero (llevar el eje a su final de carrera, o `pote cero`) y el
-  servo activo (`servo hombro 90`); el lazo arranca desde donde está el brazo, sin saltos. Sin cero, el
-  recorrido podría cruzar −180/+180 y la medición saltaría 360°.
-- Sentidos probados en el brazo: de 90 a 100 los dos servos se alejan del final y el encoder sube ~10°
-  (relación servo–eje ≈ 1:1).
+- El lazo arranca desde donde está el brazo, sin saltos, y enciende el servo si hace falta (ver *Relación
+  absoluta*).
 - Cada 20 ms: la referencia `ref` va hacia el objetivo con perfil trapezoidal: acelera a `acel` grados/s² hasta
   `vel` grados/s y frena a `acel` para llegar justo (de fábrica 20°/s² y 10°/s: medio segundo para arrancar y
-  2,5° de frenado). Así el brazo pesado no arranca ni frena de golpe. El servo se manda a `base + ref + comp + integ + prop + dither`:
-  - `base`: diferencia servo–brazo al arrancar (montaje del horn).
-  - `comp`: compensación del juego, `+juego` al subir y `−juego` al bajar. Al cambiar de sentido avanza lo mismo
+  2,5° de frenado). Así el brazo pesado no arranca ni frena de golpe. El servo se manda a `b + g × (ref + integ + prop + dither) + comp`:
+  - `b + g × ángulo`: relación absoluta servo–eje (ver arriba).
+  - `comp`: compensación del juego, en grados de servo, `+juego` al subir y `−juego` al bajar. Al cambiar de sentido avanza lo mismo
     que la referencia en cada ciclo, así la toma del juego también acelera y frena con la rampa.
   - `integ`: corrección lenta, `k` % del error por ciclo, con zona muerta de 0,3° y limitada a ±3°.
   - `prop`: `p`/10 × error, limitado a ±3°: si el brazo se queda atrás, el servo se adelanta y empuja más fuerte.
@@ -170,11 +188,23 @@ mide con el encoder y arranca desde donde esté.
 - Sin alarma en el lazo: la vigila el operador con la fuente. Si el encoder no contesta en un ciclo, el servo se
   queda donde está hasta la lectura siguiente. La parada por final de carrera sigue activa.
 - En cada cambio de sentido la corrección lenta (`integ`) vuelve a 0.
-- Al volver a arrancar un lazo apagado, si nadie tocó el servo ni el cero desde entonces, retoma exactamente
-  como estaba (misma base, compensación y corrección): el servo no se mueve. Antes se recalculaba la base con
-  la compensación del juego en 0, pero el servo ya la traía puesta: quedaba metida en la base y al moverse se
-  sumaba otra vez (hombro 2° por delante de la rampa y 4,6° de sobrepaso en 60). Si el servo se apagó, se
-  movió, se le cambió el pulso o hubo parada, arranca de cero.
+- Ajuste con la relación absoluta (los dos ejes a la vez, `mover` 30 ↔ 60 dos veces a 10°/s). Sin
+  corrección, con el juego del barrido, los dos se pasan al llegar (hombro 63,1 en vez de 60 y 28,3 en vez de
+  30): ese juego incluye el atraso del brazo en movimiento. Con menos juego mejora:
+
+  | Juego (hombro / codo) | p, k | Hombro: rms / sobrepaso / error final | Codo: rms / sobrepaso / error final |
+  |---|---|---|---|
+  | 3,4 / 2,8 | 0, 0 | 2,22° / 3,3° / 3,2° | 1,33° / 2,5° / 2,5° |
+  | 3,4 / 2,8 | 10, 2 / 10, 5 (anterior) | 1,29° / 2,4° / 1,7° | 0,80° / 0,9° / 0,9° |
+  | 1,0 / 1,2 | 0, 0 | 1,60° / 1,1° / 1,1° | 1,23° / 0,3° / 0,3° |
+  | 1,0 / 1,2 | 5, 5 | 0,76° / 2,0° / 0,7° | 0,58° / 1,3° / 0,7° |
+  | **1,0 / 1,2** | **10, 10 (de fábrica)** | **0,79–0,83° / 0,8–2,1° / 0,3–0,5°** | **0,44–0,49° / 0,6–1,2° / 0,3°** |
+  | 1,0 / 1,2 | 10, 15 | 3,01° / 6,6° / 3,8° | 1,63° / 3,1° / 2,5° |
+  | 1,0 / 1,2 | 15, 10 | 2,23° / 5,1° / 5,0° | 1,08° / 2,2° / 3,0° |
+  | 1,8 / 1,6 | 10, 10 | 2,01° / 5,9° / 4,4° | 0,98° / 1,8° / 1,3° |
+
+  Con más ganancia el brazo oscila. Recorrido largo con el ajuste de fábrica (20/20 → 130/150 → 20/20):
+  hombro rms 0,64°, error máx. 2,2°, llegada a 0,7°; codo rms 0,41°, error máx. 1,8°, llegada a 0,4°.
 - Barrido de todo el recorrido con 20° de margen (20° → 150° → 20° a 10°/s, de a un eje), sin paradas:
 
   | Eje | Error rms | Error en franjas de 10° | Llegada a 150 / 20 | Servo − brazo subiendo / bajando |
@@ -187,6 +217,25 @@ mide con el encoder y arranca desde donde esté.
   quieto en el codo). Con la alimentación del hombro sin Dupont los números quedaron parecidos a los de
   antes (codo rms 0,91° contra 0,83°; hombro 29–38 % de ciclos quieto contra 29 %): los tirones son del
   servo y el rozamiento, no de la alimentación.
+- Codo después de ajustar la holgura del motor (30° ↔ 60°, 10°/s): la histéresis bajó de 5,4° a 4,4°, juego
+  2,2°. Comparado con la misma secuencia:
+
+  | Ajuste | Quieto | rms | Error máx. | Sobrepaso | Error final |
+  |---|---|---|---|---|---|
+  | juego 2,7, p 10, k 2 (anterior) | 39 % | 0,88° | 2,8° | 1,9° | 1,4° |
+  | **juego 2,2, p 10, k 5 (de fábrica)** | 46 % | **0,75°** | **2,3°** | **0,6°** | **0,6°** |
+  | juego 2,2, p 20, k 2 | 33 % | 1,57° | 4,4° | 0,5° | 0,5° |
+  | juego 2,2, p 15, k 5 | 44 % | 0,90° | 4,2° | 0,3° | 0,3° |
+  | juego 2,2, p 10, k 8 | 48 % | 0,76° | 2,2° | 1,4° | 0,9° |
+  | 15°/s | 39 % | 1,14° | 7,4° | 0,8° | 0,7° |
+  | acel 40°/s² | 38 % | 0,80° | 2,5° | 0,8° | 0,8° |
+
+  PWM a 100, 200 o 300 Hz: igual que a 50 Hz (41–44 % quieto, rms 0,72–0,75°). Alimentación a 6,8 V: el codo
+  oscila solo (el control interno del servo rebota hasta 13° con la inercia del brazo); a 5 y 6 V no.
+- Comparado con el firmware del ESP32 (MCPWM): el pulso es el mismo (50 Hz, 1 µs, se cambia al empezar el
+  período). Aquel andaba en lazo abierto (espejo de potenciómetros o línea recta con cinemática inversa) y el
+  servo recibía una rampa limpia. Este lazo corrige con el encoder en cada ciclo: en el 19 % de los ciclos de
+  rampa del codo el pulso va al revés de la rampa, porque responde a cada traba del servo.
 - Los "saltos" de 5–6° en 20 ms que aparecen a veces en el log son líneas perdidas en el puente TCP (hay
   500–600 ms entre esas dos filas), no movimiento del brazo.
 
@@ -200,10 +249,10 @@ mide con el encoder y arranca desde donde esté.
      el homing.
   3. El lazo lo saca en rampa hasta 5° y avisa `homing hombro: listo, en 5 grados con el lazo activo`.
 - Errores: el servo llegó a 0 sin tocar el final, o el final sigue pulsado 1 s después de llegar a 5°.
-- Hace falta el servo activo: al encender el PWM sin saber dónde está el servo, saltaría. Después de
-  reiniciar, `servo <nombre> <angulo>` con el último valor que tenía (el brazo no se mueve con el PWM apagado).
-- Probado: el codo tocó el final, puso el cero y quedó en 4,9°. El hombro llegó a servo 0 (500 µs) a 0,6° de su
-  final; con el pulso desde 440 µs lo tocó y quedó en 5,8°.
+- Si el servo está apagado, lo enciende según la relación absoluta con el cero que había. Sin cero da error:
+  primero `servo <nombre> <angulo>` cerca de donde está el brazo.
+- Probado: con 440 µs el hombro llegó a servo 0 sin tocar el final; con 400 µs y el codo a 2560 µs los dos lo
+  tocaron. Ceros medidos: hombro 1886–1901, codo 2140–2149 (1 cuenta = 0,09°).
 
 ### Movimiento conjunto
 
