@@ -170,6 +170,25 @@ mide con el encoder y arranca desde donde esté.
 - Sin alarma en el lazo: la vigila el operador con la fuente. Si el encoder no contesta en un ciclo, el servo se
   queda donde está hasta la lectura siguiente. La parada por final de carrera sigue activa.
 - En cada cambio de sentido la corrección lenta (`integ`) vuelve a 0.
+- Al volver a arrancar un lazo apagado, si nadie tocó el servo ni el cero desde entonces, retoma exactamente
+  como estaba (misma base, compensación y corrección): el servo no se mueve. Antes se recalculaba la base con
+  la compensación del juego en 0, pero el servo ya la traía puesta: quedaba metida en la base y al moverse se
+  sumaba otra vez (hombro 2° por delante de la rampa y 4,6° de sobrepaso en 60). Si el servo se apagó, se
+  movió, se le cambió el pulso o hubo parada, arranca de cero.
+- Barrido de todo el recorrido con 20° de margen (20° → 150° → 20° a 10°/s, de a un eje), sin paradas:
+
+  | Eje | Error rms | Error en franjas de 10° | Llegada a 150 / 20 | Servo − brazo subiendo / bajando |
+  |---|---|---|---|---|
+  | hombro | 1,20° | prom. −0,9 a +0,7° | 151,7 / 19,2 | +5 a +8,6° / 0 a −4,7° |
+  | codo | 0,84° | prom. −1,1 a +1,1° | 150,2 / 18,8 | +5,2 a +6,6° / +2 a −4° |
+
+  El servo queda en ~155° con el brazo en 150°, lejos de su tope de 180°. Lo peor es el arranque al volver
+  de 150: el brazo tarda en salir mientras el servo recorre el juego (hasta 6,6° de error en el hombro y 0,6 s
+  quieto en el codo). Con la alimentación del hombro sin Dupont los números quedaron parecidos a los de
+  antes (codo rms 0,91° contra 0,83°; hombro 29–38 % de ciclos quieto contra 29 %): los tirones son del
+  servo y el rozamiento, no de la alimentación.
+- Los "saltos" de 5–6° en 20 ms que aparecen a veces en el log son líneas perdidas en el puente TCP (hay
+  500–600 ms entre esas dos filas), no movimiento del brazo.
 
 ### Homing
 
@@ -196,6 +215,8 @@ mide con el encoder y arranca desde donde esté.
 - Probado (5,9/4,9 → 60/30 → 30/90 → 90/60 → 30/30): en los cuatro movimientos las dos rampas terminaron
   con 20–60 ms de diferencia, el brazo quedó a ≤ 1,5° del objetivo y el error máximo en la rampa fue de 2–5°
   (6,8° en el codo al salir del homing a velocidad escalada, por el juego y el rozamiento a baja velocidad).
+  Con el arreglo de retomar el lazo, la misma secuencia dio error máximo de 1,7–3,7° y el brazo quedó a
+  ≤ 1,3° del objetivo.
 - Mientras el lazo maneja un servo, `servo <nombre> <angulo>` da error; `servo <nombre> off` apaga los dos.
 
 Conexión con el ESP32-S3 (lógica de 3,3 V en ambos): TX del ESP → PA10, RX del ESP ← PA9, GND común.

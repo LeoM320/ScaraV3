@@ -119,6 +119,7 @@ typedef struct {
 	int32_t integ;		///< Correccion lenta acumulada [centesimas de grado], +-300.
 	int32_t servo;		///< Comando del servo [centesimas de grado del servo, 0..18000].
 	int32_t anterior;	///< Medicion del ciclo anterior [centesimas], para detectar saltos.
+	uint16_t cero;		///< Cero del encoder (raw) con el que se calcularon base y ref.
 } lazo_t;
 
 static volatile uint8_t rx_buf[RX_TAM];		///< Buffer circular: la interrupcion escribe, el loop lee.
@@ -658,6 +659,8 @@ static int parada_revisar(void)
 	}
 	lazos[0].activo = 0;
 	lazos[1].activo = 0;
+	lazos[0].servo = -10;	/* servos sueltos: el lazo arranca de cero la proxima vez */
+	lazos[1].servo = -10;
 	homing[0] = 0;
 	homing[1] = 0;
 	snprintf(resp, sizeof(resp), "\r\nPARADA DE EMERGENCIA: final del %s; PWM apagados",
@@ -820,10 +823,17 @@ static int lazo_actualizar(void)
 /**
  * @brief Le da un objetivo al lazo de un eje y, si estaba apagado, lo arranca sin saltos.
  *
- * Al arrancar, la rampa sale de donde esta el brazo y el servo de donde esta ahora:
- * base = servo - signo x medido. Por eso el servo tiene que estar activo. Sin cero fijado el
- * angulo esta medido desde raw = 0 y el recorrido podria cruzar -180/+180 (la medicion
- * saltaria 360 grados): por eso tambien hace falta el cero.
+ * Al arrancar hay dos casos:
+ * - Retomar: si nadie toco el servo ni el cero desde que el lazo lo solto (el servo sigue
+ *   activo en el ultimo valor que le mando el lazo), sigue con todo como estaba: base, comp,
+ *   integ y ref. Asi el servo no se mueve. Antes se recalculaba base con comp = 0, y la
+ *   compensacion de juego que ya tenia el servo quedaba metida en base: al moverse se
+ *   sumaba otra vez (medido en el hombro: 2 grados por delante y 4,6 de sobrepaso).
+ * - De cero: la rampa sale de donde esta el brazo y el servo de donde esta ahora:
+ *   base = servo - signo x medido, sin compensacion de juego todavia.
+ * El servo tiene que estar activo. Sin cero fijado el angulo esta medido desde raw = 0 y el
+ * recorrido podria cruzar -180/+180 (la medicion saltaria 360 grados): por eso tambien hace
+ * falta el cero.
  * La escala vuelve a 1 (velocidad y aceleracion completas).
  * @param i eje: 0 hombro, 1 codo.
  * @param objetivo angulo pedido [centesimas de grado].
@@ -846,14 +856,18 @@ static const char *lazo_iniciar(int i, int32_t objetivo)
 			return "el encoder no responde";
 		}
 		l->anterior = pote_decimas(i, raw) * 10;
-		l->ref = l->anterior;
+		int retomar = (servos[i].decimas == l->servo / 10) && (l->cero == pote_cero[i]);
+		if (!retomar) {
+			l->ref = l->anterior;
+			l->servo = servos[i].decimas * 10;
+			l->base = l->servo - l->signo * l->ref;
+			l->comp = 0;
+			l->integ = 0;
+			l->sentido = 0;
+			l->cero = pote_cero[i];
+		}
 		l->ref_f = l->ref;
 		l->v = 0;
-		l->servo = servos[i].decimas * 10;
-		l->base = l->servo - l->signo * l->ref;
-		l->comp = 0;
-		l->integ = 0;
-		l->sentido = 0;
 		lazo_ultimo = ms;
 		l->activo = 1;
 	}
@@ -1149,6 +1163,7 @@ static void cmd_servo(int argc, const char *const *argv)
 		s->activo = 0;
 		if (idx < 2) {
 			lazos[idx].activo = 0;
+			lazos[idx].servo = -10;	/* suelto, el brazo se puede mover: no retomar */
 			homing[idx] = 0;
 		}
 		snprintf(resp, sizeof(resp), "%s=off\r\n", s->nombre);
@@ -1194,6 +1209,9 @@ static void cmd_servo(int argc, const char *const *argv)
 		}
 		s->us_min = us_min;
 		s->us_max = us_max;
+		if (idx < 2) {
+			lazos[idx].servo = -10;	/* el mismo angulo ahora es otro pulso: no retomar */
+		}
 		if (s->activo) {
 			servo_aplicar(s);
 		}
