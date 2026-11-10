@@ -28,6 +28,8 @@
  * | lazo <nombre> vel <1..60>      | velocidad maxima del eje en grados/s             |
  * | lazo <nombre> k|juego|dither <v> | ajustes del lazo (ver cmd_lazo)               |
  * | lazo log on/off                | cada 20 ms: L,eje,ms,objetivo,ref,medido,servo,comp,integ |
+ * | mover <hombro> <codo>          | mueve los dos ejes a la vez, llegando juntos     |
+ * | homing [hombro/codo/off]       | busca el final, pone el cero y deja el eje en 5  |
  *
  * Angulos de hombro y codo: 0 en el final de carrera y positivos al alejarse de el.
  * Nombres de servo: hombro (PA6, TIM3_CH1), codo (PA7, TIM3_CH2), gripper (PB6, TIM4_CH1).
@@ -103,6 +105,8 @@ typedef struct {
 	uint8_t acel;		///< Aceleracion y frenado de la rampa [grados/s2].
 	float v;			///< Velocidad actual de la rampa [centesimas de grado por ciclo de 20 ms].
 	float ref_f;		///< ref con decimales, para que la aceleracion chica no se pierda al redondear.
+	float escala;		///< Multiplica vel y acel (0..1). "mover" lo baja en el eje que recorre menos,
+						///< para que los dos lleguen juntos; "lazo <nombre> <angulo>" lo vuelve a 1.
 	uint8_t k;			///< Ganancia de la correccion lenta [% del error por ciclo].
 	uint8_t p;			///< Ganancia proporcional [decimas: 10 = 1 grado de servo por grado de error].
 	int16_t juego;		///< Juego a compensar en cada sentido [centesimas de grado].
@@ -145,6 +149,21 @@ static volatile uint8_t parada = 0;	///< Parada de emergencia sin avisar: 0 = no
 static volatile uint8_t fin_pendiente[2] = {1, 1};	///< 1 = la interrupcion vio un flanco que el loop todavia no confirmo.
 													///< Arranca en 1 para leer el estado inicial.
 static volatile uint32_t fin_flanco[2] = {0, 0};	///< Instante [ms] del ultimo flanco (lo escribe la interrupcion).
+static volatile uint8_t fin_alto[2] = {0, 0};		///< ms seguidos con el pin en 1 estando libre (lo cuenta el
+													///< SysTick); 3 o mas = el final se esta tocando.
+
+#define HOMING_SALIDA	500	///< Angulo donde queda el eje al terminar el homing [centesimas de grado].
+#define HOMING_ESPERA	50	///< Ciclos de 20 ms (1 s) que espera a que el final se suelte al salir.
+
+/**
+ * @brief Estado del homing de cada eje: 0 sin homing, 1 buscando el final (el servo baja a
+ *        5 grados/s), 2 tocado (espera el cero), 3 saliendo hasta 5 grados con el lazo.
+ *
+ * Mientras no es 0, el SysTick no hace parada de emergencia con el final de ese eje.
+ */
+static volatile uint8_t homing[2] = {0, 0};
+static uint8_t homing_cuenta[2] = {0, 0};	///< Ciclos de 20 ms en el estado actual (para los plazos).
+static uint32_t homing_ultimo = 0;		///< Instante [ms] del ultimo ciclo del homing.
 
 static microrl_t rl;	///< Estado de la consola: linea que se esta escribiendo e historial.
 
@@ -157,9 +176,11 @@ static microrl_t rl;	///< Estado de la consola: linea que se esta escribiendo e 
  * Probado en el brazo (de 90 a 100, los dos se alejan del final y el encoder sube ~10
  * grados): hombro directo (0), codo invertido (1). Se puede dar vuelta sin recompilar con
  * "servo <nombre> invertir".
+ * Hombro desde 440 us: con 500 us (servo en 0) el homing se quedo a 0,6 grados del final
+ * (por el montaje del horn y el juego). 440 us le da unos 5 grados mas hacia el final.
  */
 static servo_t servos[3] = {
-	{"hombro",  TIM3, &TIM3->CCR1, TIM_CCER_CC1E, 500, 2500, 0, 0, 0},
+	{"hombro",  TIM3, &TIM3->CCR1, TIM_CCER_CC1E, 440, 2500, 0, 0, 0},
 	{"codo",    TIM3, &TIM3->CCR2, TIM_CCER_CC2E, 500, 2500, 0, 0, 1},
 	{"gripper", TIM4, &TIM4->CCR1, TIM_CCER_CC1E, 500, 2500, 0, 0, 0},
 };
@@ -176,8 +197,8 @@ static servo_t servos[3] = {
  * Dither apagado (1 grado casi no cambio nada).
  */
 static lazo_t lazos[2] = {
-	{.activo = 0, .signo = 1, .vel = 10, .acel = 20, .k = 2, .p = 10, .juego = 300, .dither = 0},
-	{.activo = 0, .signo = 1, .vel = 10, .acel = 20, .k = 2, .p = 10, .juego = 270, .dither = 0},
+	{.activo = 0, .signo = 1, .vel = 10, .acel = 20, .escala = 1, .k = 2, .p = 10, .juego = 300, .dither = 0},
+	{.activo = 0, .signo = 1, .vel = 10, .acel = 20, .escala = 1, .k = 2, .p = 10, .juego = 270, .dither = 0},
 };
 static uint32_t lazo_ultimo = 0;	///< Instante [ms] del ultimo ciclo de los lazos.
 static uint8_t lazo_log = 0;		///< 1 = cada ciclo de un lazo activo imprime una linea "L,..." para analizar.
@@ -637,6 +658,8 @@ static int parada_revisar(void)
 	}
 	lazos[0].activo = 0;
 	lazos[1].activo = 0;
+	homing[0] = 0;
+	homing[1] = 0;
 	snprintf(resp, sizeof(resp), "\r\nPARADA DE EMERGENCIA: final del %s; PWM apagados",
 			 pote_nombre[parada - 1]);
 	enviar(resp);
@@ -695,8 +718,8 @@ static int lazo_actualizar(void)
 		 *    vel grados/s -> 2 x vel;  acel grados/s2 -> acel x 100 x 0,02 x 0,02 = 0,04 x acel.
 		 *    Si la distancia que necesita para frenar (v^2 / 2a) ya alcanza lo que falta,
 		 *    frena; si no, acelera hasta vel. Si el objetivo cambia de lado, primero frena. */
-		int32_t paso = 2 * l->vel;
-		float a = 0.04f * l->acel;
+		float paso = 2.0f * l->vel * l->escala;
+		float a = 0.04f * l->acel * l->escala;
 		float falta = (float)l->objetivo - l->ref_f;
 		float s = (falta > 0) ? 1.0f : -1.0f;
 		float falta_abs = falta * s;
@@ -794,6 +817,207 @@ static int lazo_actualizar(void)
 	return 0;
 }
 
+/**
+ * @brief Le da un objetivo al lazo de un eje y, si estaba apagado, lo arranca sin saltos.
+ *
+ * Al arrancar, la rampa sale de donde esta el brazo y el servo de donde esta ahora:
+ * base = servo - signo x medido. Por eso el servo tiene que estar activo. Sin cero fijado el
+ * angulo esta medido desde raw = 0 y el recorrido podria cruzar -180/+180 (la medicion
+ * saltaria 360 grados): por eso tambien hace falta el cero.
+ * La escala vuelve a 1 (velocidad y aceleracion completas).
+ * @param i eje: 0 hombro, 1 codo.
+ * @param objetivo angulo pedido [centesimas de grado].
+ * @return NULL si arranco; si no, el texto del error (sin "ERROR: ").
+ */
+static const char *lazo_iniciar(int i, int32_t objetivo)
+{
+	lazo_t *l = &lazos[i];
+	uint16_t raw;
+	const char *iman;
+
+	if (!l->activo) {
+		if (!pote_con_cero[i]) {
+			return "falta el cero: hace homing o usa pote cero <nombre>";
+		}
+		if (!servos[i].activo) {
+			return "primero activa el servo con servo <nombre> <angulo>";
+		}
+		if (!as5600_leer(pote_bus[i], &raw, &iman)) {
+			return "el encoder no responde";
+		}
+		l->anterior = pote_decimas(i, raw) * 10;
+		l->ref = l->anterior;
+		l->ref_f = l->ref;
+		l->v = 0;
+		l->servo = servos[i].decimas * 10;
+		l->base = l->servo - l->signo * l->ref;
+		l->comp = 0;
+		l->integ = 0;
+		l->sentido = 0;
+		lazo_ultimo = ms;
+		l->activo = 1;
+	}
+	l->objetivo = objetivo;
+	l->escala = 1.0f;
+	return NULL;
+}
+
+/**
+ * @brief Raiz cuadrada por Newton (sin libm). Para los tiempos de la rampa sobra.
+ * @param x numero >= 0.
+ * @return raiz de x.
+ */
+static float raiz(float x)
+{
+	float r = (x > 1.0f) ? x : 1.0f;
+	if (x <= 0.0f) {
+		return 0.0f;
+	}
+	for (int k = 0; k < 20; k++) {
+		r = 0.5f * (r + x / r);
+	}
+	return r;
+}
+
+/**
+ * @brief Tiempo que tarda la rampa trapezoidal en recorrer una distancia, saliendo y
+ *        llegando quieta.
+ *
+ * Si alcanza la velocidad maxima (d >= v^2 / a): acelera v/a, va a v y frena v/a, en total
+ * d/v + v/a. Si no, es un triangulo: 2 x raiz(d/a).
+ * @param d distancia [grados].
+ * @param v velocidad maxima [grados/s].
+ * @param a aceleracion [grados/s2].
+ * @return tiempo [s].
+ */
+static float rampa_tiempo(float d, float v, float a)
+{
+	if (d >= v * v / a) {
+		return d / v + v / a;
+	}
+	return 2.0f * raiz(d / a);
+}
+
+/**
+ * @brief Arranca el homing de un eje: el servo baja hacia el final de carrera hasta tocarlo.
+ *
+ * Si el final ya esta pulsado, pone el cero ahora y pasa directo a salir hasta 5 grados.
+ * Hace falta el servo activo, porque sin PWM no se sabe donde esta el servo y al
+ * encenderlo saltaria: primero "servo <nombre> <angulo>" cerca de donde esta el brazo.
+ * @param i eje: 0 hombro, 1 codo.
+ * @return NULL si arranco; si no, el texto del error (sin "ERROR: ").
+ */
+static const char *homing_iniciar(int i)
+{
+	uint16_t raw;
+	const char *iman;
+
+	if (!servos[i].activo) {
+		return "primero activa el servo con servo <nombre> <angulo>, cerca de donde esta el brazo";
+	}
+	lazos[i].activo = 0;
+	homing_cuenta[i] = 0;
+	if (fin_pulsado[i]) {
+		if (!as5600_leer(pote_bus[i], &raw, &iman)) {
+			return "el encoder no responde";
+		}
+		pote_cero[i] = raw;
+		pote_con_cero[i] = 1;
+		homing[i] = 2;
+	} else {
+		pote_con_cero[i] = 0;	/* el cero viejo no vale: lo pone el final al tocarlo */
+		homing[i] = 1;
+	}
+	return NULL;
+}
+
+/**
+ * @brief Un ciclo del homing de los dos ejes (cada 20 ms, desde el loop).
+ *
+ * Estados (ver homing):
+ * 1. Buscando: el servo baja 0,1 grado por ciclo (5 grados/s, sin encoder: todavia no hay
+ *    cero) hasta que el SysTick ve el final pulsado 3 ms seguidos. Si el servo llega a 0
+ *    sin tocarlo, error.
+ * 2. Tocado: el servo queda quieto hasta que finales_revisar() confirma el pulsado (20 ms de
+ *    antirrebote) y pone el cero. Si en 200 ms no se confirma y el pin volvio a 0, fue
+ *    ruido: vuelve a buscar.
+ * 3. Saliendo: el lazo lleva el eje a 5 grados en rampa. Termina cuando llega y el final ya
+ *    se solto; si sigue pulsado 1 s despues de llegar, error.
+ * @return 1 si escribio un aviso en la consola; 0 si no.
+ */
+static int homing_actualizar(void)
+{
+	char resp[96];
+	const char *error;
+	int aviso = 0;
+
+	if ((uint32_t)(ms - homing_ultimo) < 20) {
+		return 0;
+	}
+	homing_ultimo = ms;
+
+	for (int i = 0; i < 2; i++) {
+		resp[0] = '\0';
+		switch (homing[i]) {
+		case 1:
+			/* fin_pulsado tambien: si el antirrebote ya lo confirmo, fin_alto volvio a 0. */
+			if (fin_alto[i] >= 3 || fin_pulsado[i]) {
+				homing[i] = 2;
+				homing_cuenta[i] = 0;
+			} else if (servos[i].decimas == 0) {
+				homing[i] = 0;
+				snprintf(resp, sizeof(resp), "\r\nhoming %s: ERROR: el servo llego a 0 sin tocar el final",
+						 pote_nombre[i]);
+			} else {
+				servos[i].decimas--;
+				servo_aplicar(&servos[i]);
+			}
+			break;
+
+		case 2:
+			if (fin_pulsado[i] && pote_con_cero[i]) {
+				error = lazo_iniciar(i, HOMING_SALIDA);
+				if (error != NULL) {
+					homing[i] = 0;
+					snprintf(resp, sizeof(resp), "\r\nhoming %s: ERROR: %s", pote_nombre[i], error);
+				} else {
+					homing[i] = 3;
+					homing_cuenta[i] = 0;
+				}
+			} else if (++homing_cuenta[i] >= 10 && fin_alto[i] == 0 && !fin_pulsado[i]) {
+				homing[i] = 1;		/* fue ruido: seguir buscando */
+			}
+			break;
+
+		case 3:
+			if (!lazos[i].activo) {
+				homing[i] = 0;
+				snprintf(resp, sizeof(resp), "\r\nhoming %s: ERROR: se apago el lazo al salir", pote_nombre[i]);
+			} else if (lazos[i].ref == lazos[i].objetivo) {
+				if (!fin_pulsado[i]) {
+					homing[i] = 0;
+					snprintf(resp, sizeof(resp), "\r\nhoming %s: listo, en %d grados con el lazo activo",
+							 pote_nombre[i], HOMING_SALIDA / 100);
+				} else if (++homing_cuenta[i] >= HOMING_ESPERA) {
+					homing[i] = 0;
+					lazos[i].activo = 0;
+					snprintf(resp, sizeof(resp), "\r\nhoming %s: ERROR: el final no se solto en %d grados",
+							 pote_nombre[i], HOMING_SALIDA / 100);
+				}
+			}
+			break;
+
+		default:
+			break;
+		}
+		if (resp[0] != '\0') {
+			enviar(resp);
+			aviso = 1;
+		}
+	}
+	return aviso;
+}
+
 /* ======================================================================== COMANDOS */
 
 /**
@@ -825,6 +1049,9 @@ static void cmd_help(void)
 	enviar("lazo <hombro|codo> juego <0..50>  juego a compensar, decimas de grado\r\n");
 	enviar("lazo <hombro|codo> dither <0..20> vibracion contra el rozamiento, decimas\r\n");
 	enviar("lazo log on|off                   cada 20 ms: L,eje,ms,objetivo,ref,medido,servo,comp,integ\r\n");
+	enviar("mover <hombro> <codo>             los dos ejes a la vez (3..170), llegan juntos\r\n");
+	enviar("homing [hombro|codo]              busca el final, pone el cero y queda en 5 grados\r\n");
+	enviar("homing off                        corta el homing (el servo queda donde esta)\r\n");
 }
 
 /**
@@ -922,6 +1149,7 @@ static void cmd_servo(int argc, const char *const *argv)
 		s->activo = 0;
 		if (idx < 2) {
 			lazos[idx].activo = 0;
+			homing[idx] = 0;
 		}
 		snprintf(resp, sizeof(resp), "%s=off\r\n", s->nombre);
 		enviar(resp);
@@ -930,8 +1158,8 @@ static void cmd_servo(int argc, const char *const *argv)
 
 	/* servo <nombre> <0..180> */
 	if (argc == 3) {
-		if (con_lazo) {
-			enviar("ERROR: ese servo lo maneja el lazo; apagalo con lazo <nombre> off\r\n");
+		if (con_lazo || (idx < 2 && homing[idx])) {
+			enviar("ERROR: ese servo lo maneja el lazo o el homing; apagalo con lazo <nombre> off\r\n");
 			return;
 		}
 		if (!leer_entero(argv[2], 0, 180, &angulo)) {
@@ -1020,6 +1248,7 @@ static void cmd_pote(int argc, const char *const *argv)
 			/* Los finales de carrera y los lazos se siguen atendiendo mientras se imprime. */
 			int aviso = parada_revisar();
 			aviso |= finales_revisar();
+			aviso |= homing_actualizar();
 			aviso |= lazo_actualizar();
 			if (aviso) {
 				enviar("\r\n");
@@ -1103,8 +1332,6 @@ static void cmd_lazo(int argc, const char *const *argv)
 {
 	char resp[96];
 	char t1[12], t2[12], t3[12], t4[12];
-	uint16_t raw;
-	const char *iman;
 	int i, valor;
 
 	/* lazo: estado de los dos */
@@ -1155,6 +1382,7 @@ static void cmd_lazo(int argc, const char *const *argv)
 	/* lazo <nombre> off */
 	if (argc == 3 && strcmp(argv[2], "off") == 0) {
 		l->activo = 0;
+		homing[i] = 0;
 		snprintf(resp, sizeof(resp), "%s: lazo off\r\n", pote_nombre[i]);
 		enviar(resp);
 		return;
@@ -1190,37 +1418,16 @@ static void cmd_lazo(int argc, const char *const *argv)
 			enviar("ERROR: el angulo va de 3 a 170 (0 es el final de carrera)\r\n");
 			return;
 		}
-		if (!l->activo) {
-			/* Arrancar sin saltos: la rampa sale de donde esta el brazo y el servo, de
-			 * donde esta ahora. Por eso el servo tiene que estar ya activo. */
-			/* Sin cero fijado el angulo esta medido desde raw = 0 y el recorrido puede cruzar
-			 * -180/+180: la medicion saltaria 360 grados y dispararia la alarma. */
-			if (!pote_con_cero[i]) {
-				enviar("ERROR: falta el cero: llevar el eje a su final o usar pote cero <nombre>\r\n");
-				return;
-			}
-			if (!servos[i].activo) {
-				enviar("ERROR: primero activa el servo con servo <nombre> <angulo>\r\n");
-				return;
-			}
-			if (!as5600_leer(pote_bus[i], &raw, &iman)) {
-				enviar("ERROR: el encoder no responde\r\n");
-				return;
-			}
-			/* base deja el servo donde esta: servo = base + signo x ref, con ref = medido. */
-			l->anterior = pote_decimas(i, raw) * 10;
-			l->ref = l->anterior;
-			l->ref_f = l->ref;
-			l->v = 0;
-			l->servo = servos[i].decimas * 10;
-			l->base = l->servo - l->signo * l->ref;
-			l->comp = 0;
-			l->integ = 0;
-			l->sentido = 0;
-			lazo_ultimo = ms;
-			l->activo = 1;
+		if (homing[i]) {
+			enviar("ERROR: ese eje esta haciendo homing (homing off para cortarlo)\r\n");
+			return;
 		}
-		l->objetivo = valor * 100;
+		const char *error = lazo_iniciar(i, valor * 100);
+		if (error != NULL) {
+			snprintf(resp, sizeof(resp), "ERROR: %s\r\n", error);
+			enviar(resp);
+			return;
+		}
 		texto_decimas(t1, l->ref / 10);
 		snprintf(resp, sizeof(resp), "%s: lazo hacia %d desde %s a %d grados/s\r\n",
 				 pote_nombre[i], valor, t1, l->vel);
@@ -1229,6 +1436,141 @@ static void cmd_lazo(int argc, const char *const *argv)
 	}
 
 	enviar("ERROR: uso: lazo [<nombre> <3..170> | <nombre> off | <nombre> vel|k|juego|dither <valor> | log on|off]\r\n");
+}
+
+/**
+ * @brief mover <hombro> <codo>: mueve los dos ejes a la vez, con sus lazos, y hace que
+ *        lleguen juntos.
+ *
+ * Cada eje usa su rampa (vel y acel). El que tardaria menos se hace mas lento: si se
+ * multiplican vel y acel por s, la rampa recorre s veces la distancia en el mismo tiempo.
+ * Entonces se busca la distancia D que el eje rapido recorreria, con su vel y acel
+ * completas, en el tiempo T del lento, y s = d / D:
+ * - si T >= 2 v / a (llega a vel): D = v (T - v / a);
+ * - si no (triangulo):             D = a T^2 / 4.
+ * Angulos de 3 a 170. Los lazos que estaban apagados arrancan como con "lazo".
+ * Responde: mover: hombro 30.0 -> 60, codo 30.0 -> 90, llegan en 4.6 s
+ * @param argc cantidad de palabras.
+ * @param argv palabras de la linea.
+ */
+static void cmd_mover(int argc, const char *const *argv)
+{
+	char resp[96];
+	char t1[12], t2[12];
+	int ang[2];
+	float d[2], t[2];
+	const char *error;
+
+	if (argc != 3 || !leer_entero(argv[1], 3, 170, &ang[0]) || !leer_entero(argv[2], 3, 170, &ang[1])) {
+		enviar("ERROR: uso: mover <hombro 3..170> <codo 3..170>\r\n");
+		return;
+	}
+	/* Revisar los dos antes de arrancar ninguno, para no mover uno solo. */
+	for (int i = 0; i < 2; i++) {
+		if (homing[i]) {
+			enviar("ERROR: hay un eje haciendo homing\r\n");
+			return;
+		}
+		if (!lazos[i].activo && (!pote_con_cero[i] || !servos[i].activo)) {
+			snprintf(resp, sizeof(resp), "ERROR: %s sin cero o con el servo apagado (homing o servo <nombre> <angulo>)\r\n",
+					 pote_nombre[i]);
+			enviar(resp);
+			return;
+		}
+	}
+	for (int i = 0; i < 2; i++) {
+		error = lazo_iniciar(i, ang[i] * 100);
+		if (error != NULL) {
+			lazos[0].activo = 0;	/* que no quede uno solo andando */
+			lazos[1].activo = 0;
+			snprintf(resp, sizeof(resp), "ERROR: %s: %s\r\n", pote_nombre[i], error);
+			enviar(resp);
+			return;
+		}
+		float falta = lazos[i].objetivo - lazos[i].ref_f;
+		d[i] = ((falta < 0) ? -falta : falta) / 100.0f;
+		t[i] = rampa_tiempo(d[i], lazos[i].vel, lazos[i].acel);
+	}
+
+	/* El eje mas rapido se escala para llegar en el tiempo del lento. */
+	int lento = (t[0] >= t[1]) ? 0 : 1;
+	int rapido = 1 - lento;
+	float T = t[lento];
+	float v = lazos[rapido].vel;
+	float a = lazos[rapido].acel;
+	if (d[rapido] > 0.0f && t[rapido] < T) {
+		float D = (T >= 2.0f * v / a) ? v * (T - v / a) : a * T * T / 4.0f;
+		lazos[rapido].escala = d[rapido] / D;
+	}
+
+	texto_decimas(t1, lazos[0].ref / 10);
+	texto_decimas(t2, lazos[1].ref / 10);
+	snprintf(resp, sizeof(resp), "mover: hombro %s -> %d, codo %s -> %d, llegan en %d.%d s\r\n",
+			 t1, ang[0], t2, ang[1], (int)(T * 10) / 10, (int)(T * 10) % 10);
+	enviar(resp);
+}
+
+/**
+ * @brief homing [hombro|codo|off]: busca el final de carrera, pone el cero y deja el eje en
+ *        5 grados con el lazo activo.
+ *
+ * - homing          -> los dos ejes a la vez.
+ * - homing <nombre> -> solo ese eje.
+ * - homing off      -> corta el homing de los dos; los servos quedan donde estan.
+ * Corre en segundo plano (desde el loop): la consola sigue andando y avisa al terminar.
+ * Los servos tienen que estar activos (ver homing_iniciar).
+ * @param argc cantidad de palabras.
+ * @param argv palabras de la linea.
+ */
+static void cmd_homing(int argc, const char *const *argv)
+{
+	char resp[128];
+	const char *error;
+	int desde = 0, hasta = 1;
+
+	if (argc == 2 && strcmp(argv[1], "off") == 0) {
+		for (int i = 0; i < 2; i++) {
+			if (homing[i]) {
+				homing[i] = 0;
+				lazos[i].activo = 0;
+			}
+		}
+		enviar("homing off\r\n");
+		return;
+	}
+	if (argc == 2) {
+		for (desde = 0; desde < 2 && strcmp(argv[1], pote_nombre[desde]) != 0; desde++) {
+		}
+		if (desde == 2) {
+			enviar("ERROR: uso: homing [hombro|codo|off]\r\n");
+			return;
+		}
+		hasta = desde;
+	} else if (argc != 1) {
+		enviar("ERROR: uso: homing [hombro|codo|off]\r\n");
+		return;
+	}
+
+	/* Revisar todos antes de arrancar ninguno. */
+	for (int i = desde; i <= hasta; i++) {
+		if (!servos[i].activo) {
+			snprintf(resp, sizeof(resp), "ERROR: %s: primero activa el servo con servo %s <angulo>, cerca de donde esta el brazo\r\n",
+					 pote_nombre[i], pote_nombre[i]);
+			enviar(resp);
+			return;
+		}
+	}
+	for (int i = desde; i <= hasta; i++) {
+		error = homing_iniciar(i);
+		if (error != NULL) {
+			snprintf(resp, sizeof(resp), "ERROR: %s: %s\r\n", pote_nombre[i], error);
+		} else if (homing[i] == 1) {
+			snprintf(resp, sizeof(resp), "homing %s: buscando el final a 5 grados/s\r\n", pote_nombre[i]);
+		} else {
+			snprintf(resp, sizeof(resp), "homing %s: ya estaba en el final, cero puesto\r\n", pote_nombre[i]);
+		}
+		enviar(resp);
+	}
 }
 
 /**
@@ -1288,6 +1630,10 @@ static int execute(int argc, const char *const *argv)
 		cmd_fin();
 	} else if (strcmp(argv[0], "lazo") == 0) {
 		cmd_lazo(argc, argv);
+	} else if (strcmp(argv[0], "mover") == 0) {
+		cmd_mover(argc, argv);
+	} else if (strcmp(argv[0], "homing") == 0) {
+		cmd_homing(argc, argv);
 	} else {
 		enviar("ERROR: comando desconocido: ");
 		enviar(argv[0]);
@@ -1314,18 +1660,17 @@ static int execute(int argc, const char *const *argv)
  */
 void SysTick_Handler(void)
 {
-	static uint8_t alto[2] = {0, 0};	/* ms seguidos con el pin en 1 */
-
 	ms++;
 	for (int i = 0; i < 2; i++) {
 		if (!fin_pulsado[i] && (GPIOB->IDR & (1UL << fin_pin[i]))) {
-			if (alto[i] < 255) {
-				alto[i]++;
+			if (fin_alto[i] < 255) {
+				fin_alto[i]++;
 			}
 		} else {
-			alto[i] = 0;
+			fin_alto[i] = 0;
 		}
-		if (alto[i] == 3 && ((TIM3->CCER & (TIM_CCER_CC1E | TIM_CCER_CC2E)) || (TIM4->CCER & TIM_CCER_CC1E))) {
+		/* En homing el final se toca a proposito: no hay parada para ese eje. */
+		if (fin_alto[i] == 3 && !homing[i] && ((TIM3->CCER & (TIM_CCER_CC1E | TIM_CCER_CC2E)) || (TIM4->CCER & TIM_CCER_CC1E))) {
 			TIM3->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC2E);
 			TIM4->CCER &= ~TIM_CCER_CC1E;
 			parada = i + 1;
@@ -1476,6 +1821,7 @@ int main(void)
 		 * el prompt y lo que se estaba escribiendo (Ctrl+R en microrl). */
 		int aviso = parada_revisar();
 		aviso |= finales_revisar();
+		aviso |= homing_actualizar();
 		aviso |= lazo_actualizar();
 		if (aviso) {
 			microrl_insert_char(&rl, KEY_DC2);

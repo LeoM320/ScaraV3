@@ -15,7 +15,8 @@ comentarios Doxygen. Se arma de a poco: cada periférico se agrega y se valida e
 | 2 | PWM de 50 Hz para los tres servos (TIM3, TIM4), apagados al arrancar; comando `servo` | compila; falta probar con los servos |
 | 3 | I2C1 e I2C2 a 100 kHz con los encoders AS5600; comando `pote` | compila; falta probar con los sensores |
 | 4 | Finales de carrera NC en PB12 (hombro) y PB13 (codo) con pull-up e interrupción EXTI; al pulsarse ponen el cero del encoder; comando `fin` | compila; falta probar |
-| 5 | Ángulos positivos desde el final de carrera; lazo angular por eje con rampa y alarma; comando `lazo` | compila; falta probar |
+| 5 | Ángulos positivos desde el final de carrera; lazo angular por eje con rampa; comando `lazo` | probado en el brazo |
+| 6 | Homing automático (`homing`) y movimiento conjunto de los dos ejes (`mover`) | probado en el brazo |
 
 ## Consola (microrl)
 
@@ -47,6 +48,9 @@ se ejecuta como comando; la placa hace eco de lo que recibe y muestra el prompt 
 | `lazo <hombro\|codo> juego <0..50>` | juego a compensar en décimas de grado (hombro 30 = 3°, codo 27 = 2,7°) |
 | `lazo <hombro\|codo> dither <0..20>` | vibración contra el rozamiento, en décimas (de fábrica 0) |
 | `lazo log on\|off` | cada 20 ms, por cada lazo activo: `L,eje,ms,objetivo,ref,medido,servo,comp,integ` (centésimas de grado; eje 0 = hombro, 1 = codo) |
+| `mover <hombro> <codo>` | los dos ejes a la vez (3..170), llegando juntos: `mover: hombro 5.9 -> 60, codo 4.9 -> 30, llegan en 5.9 s` |
+| `homing` / `homing <hombro\|codo>` | busca el final, pone el cero y deja el eje en 5° con el lazo activo |
+| `homing off` | corta el homing; los servos quedan donde están |
 
 Los errores se responden con una línea que empieza con `ERROR:`.
 
@@ -65,7 +69,7 @@ Los errores se responden con una línea que empieza con `ERROR:`.
   (0° = `max`, 180° = `min`); hombro y gripper van directos.
 - `servo <nombre> invertir` da vuelta el sentido sin recompilar (con el servo apagado); `servo` muestra
   `directo` o `invertido`. Se pierde al reiniciar: cuando quede bien, se fija en el código.
-- Pulso = `min + (max − min) × ángulo / 180` (si está invertido, con `180 − ángulo`). De fábrica 500–2500 µs para los tres; la calibración se pierde
+- Pulso = `min + (max − min) × ángulo / 180` (si está invertido, con `180 − ángulo`). De fábrica 440–2500 µs el hombro (con 500 µs el homing se quedaba a 0,6° del final) y 500–2500 µs codo y gripper; la calibración se pierde
   al reiniciar (todavía no se guarda en flash).
 
 ### Encoders AS5600
@@ -166,6 +170,32 @@ mide con el encoder y arranca desde donde esté.
 - Sin alarma en el lazo: la vigila el operador con la fuente. Si el encoder no contesta en un ciclo, el servo se
   queda donde está hasta la lectura siguiente. La parada por final de carrera sigue activa.
 - En cada cambio de sentido la corrección lenta (`integ`) vuelve a 0.
+
+### Homing
+
+- `homing` hace los dos ejes a la vez (o uno con `homing hombro` / `homing codo`) y corre en segundo plano:
+  la consola sigue andando y avisa al terminar.
+  1. El servo baja hacia el final a 5°/s, sin encoder (todavía no hay cero).
+  2. Cuando el final aparece pulsado 3 ms seguidos, el servo se queda quieto; tras el antirrebote se pone el
+     cero (`fin hombro: cero en raw=1942`). En ese eje no se dispara la parada de emergencia mientras dura
+     el homing.
+  3. El lazo lo saca en rampa hasta 5° y avisa `homing hombro: listo, en 5 grados con el lazo activo`.
+- Errores: el servo llegó a 0 sin tocar el final, o el final sigue pulsado 1 s después de llegar a 5°.
+- Hace falta el servo activo: al encender el PWM sin saber dónde está el servo, saltaría. Después de
+  reiniciar, `servo <nombre> <angulo>` con el último valor que tenía (el brazo no se mueve con el PWM apagado).
+- Probado: el codo tocó el final, puso el cero y quedó en 4,9°. El hombro llegó a servo 0 (500 µs) a 0,6° de su
+  final; con el pulso desde 440 µs lo tocó y quedó en 5,8°.
+
+### Movimiento conjunto
+
+- `mover <hombro> <codo>` arranca los dos lazos (si estaban apagados) y les da el objetivo a la vez.
+- Para que lleguen juntos, el eje que tardaría menos se escala: multiplicar `vel` y `acel` por s hace recorrer
+  s veces la distancia en el mismo tiempo. Con el tiempo T del eje lento se calcula la distancia D que el rápido
+  haría con su rampa completa (`v (T − v/a)` si llega a `vel`, `a T²/4` si no) y s = d / D.
+- `lazo <nombre> <angulo>` vuelve la escala a 1.
+- Probado (5,9/4,9 → 60/30 → 30/90 → 90/60 → 30/30): en los cuatro movimientos las dos rampas terminaron
+  con 20–60 ms de diferencia, el brazo quedó a ≤ 1,5° del objetivo y el error máximo en la rampa fue de 2–5°
+  (6,8° en el codo al salir del homing a velocidad escalada, por el juego y el rozamiento a baja velocidad).
 - Mientras el lazo maneja un servo, `servo <nombre> <angulo>` da error; `servo <nombre> off` apaga los dos.
 
 Conexión con el ESP32-S3 (lógica de 3,3 V en ambos): TX del ESP → PA10, RX del ESP ← PA9, GND común.
