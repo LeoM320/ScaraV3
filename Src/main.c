@@ -2562,7 +2562,8 @@ static void cmd_pos(void)
  * - ir <x> <y>         -> recta desde donde esta la referencia de los lazos hasta (x, y).
  * - ir libre <x> <y>   -> sin recta: cinematica inversa del destino y los dos ejes giran
  *                         a la vez como con "mover" (la punta hace un arco). Usa vel y
- *                         acel de cada lazo, no las de "ir".
+ *                         acel de cada lazo, no las de "ir". Usa el codo del lado de
+ *                         ahora; si de ese lado no llega, lo invierte.
  * - ir vel <5..100>    -> velocidad de la punta [mm/s] (de fabrica 30).
  * - ir acel <10..255>  -> aceleracion y frenado [mm/s2] (de fabrica 60).
  * - ir off             -> corta el recorrido; los ejes se quedan donde estan.
@@ -2632,12 +2633,18 @@ static void cmd_ir(int argc, const char *const *argv)
 			}
 			qc = pote_decimas(1, raw) * 10;
 		}
+		/* Si de este lado no llega, prueba con el codo del otro lado: los ejes giran derecho
+		 * y el codo pasa por el brazo estirado en el camino. */
 		int lado = (cin_angulo(1, qc) >= 0) ? 1 : -1;
+		const char *quien = "ir libre";
 		if (!cin_inversa(x, y, lado, &q[0], &q[1])) {
-			enviar("ERROR: fuera de alcance o de los limites de los ejes (codo de este lado)\r\n");
-			return;
+			if (!cin_inversa(x, y, -lado, &q[0], &q[1])) {
+				enviar("ERROR: fuera de alcance o de los limites de los ejes (con el codo de los dos lados)\r\n");
+				return;
+			}
+			quien = "ir libre (invierte el codo)";
 		}
-		mover_ejes(q, "ir libre");
+		mover_ejes(q, quien);
 		return;
 	}
 	if (argc != 3 || !leer_entero(argv[1], -450, 450, &x) || !leer_entero(argv[2], -450, 450, &y)) {
