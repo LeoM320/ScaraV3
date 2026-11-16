@@ -12,7 +12,8 @@
  * | help                           | lista de comandos                                |
  * | led [on/off]                   | prende o apaga PC13; sin dato, informa el estado |
  * | servo                          | estado y configuracion de los tres servos        |
- * | servo <nombre> <0..180>        | lleva el servo a ese angulo (activa su PWM)      |
+ * | servo <nombre> <0..180>        | lleva el servo a ese angulo en rampa (sin saltar)|
+ * | servo vel / acel               | velocidad y aceleracion de esa rampa             |
  * | servo <nombre> off             | apaga el PWM de ese servo (queda suelto)         |
  * | servo <nombre> pulso <min> <max> | pulso en us para 0 y 180 grados                |
  * | servo <nombre> invertir        | da vuelta el sentido del servo (apagado)         |
@@ -23,7 +24,7 @@
  * | i2c                            | nivel de SCL/SDA, BUSY y direcciones que responden |
  * | fin                            | estado de los finales de carrera                 |
  * | lazo                           | estado del control angular de hombro y codo      |
- * | lazo <nombre> <3..max>         | lleva el eje a ese angulo en rampa (hombro 145, codo 170) |
+ * | lazo <nombre> <0..180>         | lleva el eje a ese angulo en rampa (0 a 180)     |
  * | lazo <nombre> off              | apaga el lazo (el servo queda quieto)            |
  * | lazo <nombre> vel <1..60>      | velocidad maxima del eje en grados/s             |
  * | lazo <nombre> k|juego|dither <v> | ajustes del lazo (ver cmd_lazo)               |
@@ -32,24 +33,26 @@
  * | homing [hombro/codo/off]       | busca el final, pone el cero y deja el eje en 5  |
  * | pos                            | posicion de la punta en mm (cinematica directa)  |
  * | ir <x> <y> / vel / acel / off  | punta en linea recta a (x, y) mm                 |
+ * | ir libre <x> <y>               | a (x, y) mm girando los dos ejes juntos (arco)   |
  * | mot [igual/opuesto [+/-] / off] | motores del extremo al 100 % durante 2 s        |
  * | mot paso <sentido> [n]         | sube/baja/horario/antihorario n ranuras de motor |
  * | mot vel / ajuste / log / live  | ajustes, log y sensores del extremo              |
  * | mot giro <-90..90> / mot cero  | gripper a ese angulo en grados / motores en 0    |
  * | mot sube|baja <mm>             | desplaza la barra sin girarla                    |
  * | mot homing                     | sube hasta el final axial (referencia de altura) |
+ * | tof [live]                     | distancia de los dos TOF200C (VL53L0X) en mm     |
  *
  * Extremo: dos motores DC N20 por un L298N (doble puente H). La barra tiene rosca de los dos
  * sentidos: los motores en el mismo sentido la desplazan y en sentidos opuestos la giran.
- * - Motor A: ENA en PA2 (TIM2_CH3, PWM ~1 kHz), IN1 en PB0, IN2 en PB1.
- * - Motor B: ENB en PA3 (TIM2_CH4, PWM ~1 kHz), IN3 en PA4, IN4 en PA5.
- * - Sensores de barrera KY (uno por motor): A en PB5, B en PB4 (cruzados en el cableado), muestreados cada 1 ms; cuentan
+ * - Motor A: ENA en PA0 (TIM2_CH1, PWM ~1 kHz), IN1 en PB1, IN2 en PB7.
+ * - Motor B: ENB en PA1 (TIM2_CH2, PWM ~1 kHz), IN3 en PA4, IN4 en PA5.
+ * - Sensores de barrera KY (uno por motor): A en PB4 (ENC_A), B en PB5 (ENC_B), muestreados cada 1 ms; cuentan
  *   los dos flancos (discos de 30 ranuras: 60 flancos por vuelta). No dan el sentido: se
  *   toma del ultimo que se le mando al motor.
  * - Sentidos: A y B en + bajan la barra; A en + y B en - la giran en sentido horario.
  *   Desplazamiento = (A + B) / 2 y giro = (A - B) / 2: para que la barra no gire al
  *   desplazarse (ni al reves), "mot paso" hace avanzar a los dos motores juntos.
- * - Finales del extremo: axial (tope de arriba) en PB14 y giro en PB15 (se toca girando
+ * - Finales del extremo: axial (tope de arriba) en PB12 (FC_Z) y giro en PB0 (FC_ROT) (se toca girando
  *   antihorario, solo estando arriba). Normal cerrados a GND con pull-up, como los del brazo.
  *   Cortan cualquier movimiento que vaya hacia ellos.
  *
@@ -59,10 +62,15 @@
  *
  * Encoders AS5600 (I2C a 100 kHz, direccion 0x36): hombro en I2C1 (PB8 SCL, PB9 SDA),
  * codo en I2C2 (PB10 SCL, PB3 SDA).
+ * Sensores de distancia TOF200C (VL53L0X, direccion 0x29, sin XSHUT): tof1 en I2C1 y tof2 en
+ * I2C2, compartiendo el bus con el AS5600. Todo el I2C se usa solo desde el loop principal.
  *
- * Finales de carrera: hombro en PB12, codo en PB13. Normal cerrados a GND, con pull-up
- * interna: libre = pin en 0, pulsado (o cable cortado) = pin en 1. Se detectan por
- * interrupcion (EXTI12 y EXTI13, los dos flancos), con 20 ms de antirrebote. Durante el
+ * Pinout: el de la PCB central (GUIA_PROTOBOARD.md, netlist del 10/11/2026).
+ *
+ * Finales de carrera: hombro en P4 y codo en P5 del PCF8574 (I2C1, 0x20); boton de
+ * emergencia (normal abierto a GND) en P7. Normal cerrados a GND, con pull-up de 10 kΩ:
+ * libre = 0, pulsado (o cable cortado) = 1. Se leen cada 5 ms desde el loop, con 20 ms de
+ * antirrebote. Sin el PCF8574 todo lo demas anda: no hay finales ni homing. Durante el
  * homing, al pulsarse, la posicion actual del encoder pasa a ser 0 grados y se avisa por la
  * consola: "fin hombro: cero en raw=1234". Fuera del homing solo se avisa: un falso
  * contacto en el cable no puede correr el cero.
@@ -143,7 +151,8 @@ typedef struct {
 	float ref_f;		///< ref con decimales, para que la aceleracion chica no se pierda al redondear.
 	float escala;		///< Multiplica vel y acel (0..1). "mover" lo baja en el eje que recorre menos,
 						///< para que los dos lleguen juntos; "lazo <nombre> <angulo>" lo vuelve a 1.
-	uint8_t k;			///< Ganancia de la correccion lenta [% del error por ciclo].
+	uint8_t k;			///< Ganancia de la correccion lenta al llegar (LAZO_ASENTAR) [% del error por ciclo].
+	uint8_t km;			///< Ganancia de la correccion lenta en marcha [% del error por ciclo].
 	uint8_t p;			///< Ganancia proporcional [decimas: 10 = 1 grado de servo por grado de error].
 	int16_t juego;		///< Juego a compensar en cada sentido [centesimas de grado de servo].
 	int16_t dither;		///< Amplitud del dither [centesimas de grado]; 0 = sin dither.
@@ -154,6 +163,8 @@ typedef struct {
 	int32_t integ;		///< Correccion lenta acumulada [centesimas de grado], +-LAZO_INTEG_MAX.
 	int32_t servo;		///< Comando del servo [centesimas de grado del servo, 0..18000].
 	int32_t anterior;	///< Ultima medicion [centesimas], para el estado del lazo.
+	uint8_t saltos;		///< Lecturas seguidas descartadas por saltar demasiado (ver lazo_actualizar).
+	uint8_t asentar;	///< Ciclos de 20 ms que la correccion lenta sigue sumando despues de llegar.
 } lazo_t;
 
 static volatile uint8_t rx_buf[RX_TAM];		///< Buffer circular: la interrupcion escribe, el loop lee.
@@ -174,7 +185,9 @@ static const char *const pote_nombre[2] = {"hombro", "codo"};	///< Nombre en los
  * al alejarse del final pasa por 4095 -> 0, y pote_decimas() lo resuelve. Si se desarma un
  * eje, hacer homing y copiar aca lo que avisa "fin <nombre>: cero en raw=...".
  */
-static uint16_t pote_cero[2] = {3868, 2148};
+/* 16/11/2026: cero puesto por el usuario con "pote cero", servos en 0 grados y el codo
+ * invertido (antes: 2777 y 2573 el 15/11; 3868 y 2148 en los finales de carrera). */
+static uint16_t pote_cero[2] = {550, 3940};
 static uint8_t pote_con_cero[2] = {1, 1};	///< 1 si el cero vale (0 solo mientras el homing lo busca).
 
 /**
@@ -186,15 +199,19 @@ static uint8_t pote_con_cero[2] = {1, 1};	///< 1 si el cero vale (0 solo mientra
  */
 static const int8_t pote_signo[2] = {1, -1};
 
-static const uint32_t fin_pin[2] = {12, 13};	///< Pin (de GPIOB) y linea EXTI de cada final de carrera.
-static volatile uint8_t fin_pulsado[2] = {0, 0};	///< Estado ya filtrado del rebote: 1 = pulsado.
+/* Finales de hombro y codo y boton de emergencia: entradas del PCF8574 (I2C1, 0x20). */
+#define PCF_DIR		0x20	///< Direccion I2C del PCF8574 (A0..A2 a GND).
+#define PCF_PERIODO	5		///< Cada cuanto se lee el PCF8574 [ms].
+#define PCF_FIN0	4		///< Bit del final del hombro (P4); el del codo es el siguiente (P5).
+#define PCF_EMERG	7		///< Bit del boton de emergencia (P7, normal abierto a GND: 0 = apretado).
+static uint8_t pcf_ok = 0;			///< 1 si el PCF8574 respondio en la ultima lectura.
+static uint32_t pcf_revisado = 0;	///< Ultima lectura del PCF8574 [ms].
+static uint8_t fin_pulsado[2] = {0, 0};	///< Estado ya filtrado del rebote: 1 = pulsado. Sin PCF8574, 0.
+static uint32_t fin_desde[2] = {0, 0};	///< Desde cuando [ms] la lectura coincide con fin_pulsado.
+static uint8_t fin_alto[2] = {0, 0};		///< Lecturas seguidas con el final en 1 estando libre:
+											///< 2 o mas (5 a 10 ms) = el final se esta tocando.
 static volatile uint8_t parada = 0;	///< Parada de emergencia sin avisar: 0 = no; 1 o 2 = la provoco
-									///< el final del hombro o del codo (la pone la interrupcion).
-static volatile uint8_t fin_pendiente[2] = {1, 1};	///< 1 = la interrupcion vio un flanco que el loop todavia no confirmo.
-													///< Arranca en 1 para leer el estado inicial.
-static volatile uint32_t fin_flanco[2] = {0, 0};	///< Instante [ms] del ultimo flanco (lo escribe la interrupcion).
-static volatile uint8_t fin_alto[2] = {0, 0};		///< ms seguidos con el pin en 1 estando libre (lo cuenta el
-													///< SysTick); 3 o mas = el final se esta tocando.
+									///< el final del hombro o del codo; 3 = el boton de emergencia.
 
 #define HOMING_SALIDA	500	///< Angulo donde queda el eje al terminar el homing [centesimas de grado].
 #define HOMING_SALIDA_MAX 2000	///< Hasta donde sube buscando que el final se suelte [centesimas de grado].
@@ -210,14 +227,18 @@ static volatile uint8_t fin_alto[2] = {0, 0};		///< ms seguidos con el pin en 1 
  *
  * - Hombro: eslabon horizontal (t1 = 0). El final de carrera toca un poco mas abajo.
  * - Codo: eslabon del codo a 90 grados del eslabon del hombro (t2 = 90).
- * Medidas a mano por el usuario el 10/11/2026.
+ * Medidas el 16/11/2026 con el brazo puesto a mano por el usuario, con los ceros nuevos:
+ * hombro a 10,1 grados del lazo y codo a 9,1 (antes, 10/11: 3926 y 1951).
  */
-static const uint16_t cin_raw[2] = {3926, 1951};
+static const uint16_t cin_raw[2] = {665, 3836};
 #define HOMING_TOLERANCIA 100	///< Distancia maxima [decimas de grado] entre el cero nuevo y el guardado.
 /** Tope de la correccion lenta (integ) [centesimas de grado]. Era 300: con el hombro
  *  levantando el brazo a ~28 grados el servo cede y hacen falta ~6 grados por encima del
  *  modelo; con +-3 quedaba 1,2 grados corto. */
 #define LAZO_INTEG_MAX 800
+/** Ciclos de 20 ms que la correccion lenta sigue sumando despues de llegar (100 = 2 s). Con
+ *  1 s el hombro seguia acomodandose despues y quedaba 1,5 a 2 grados corrido. */
+#define LAZO_ASENTAR 100
 
 /**
  * @brief Estado del homing de cada eje: 0 sin homing, 1 buscando el final (el servo baja a
@@ -263,21 +284,46 @@ static servo_t servos[3] = {
  * @brief Lazos del hombro [0] y del codo [1], apagados al arrancar. Velocidad de fabrica
  *        10 grados/s: con eslabones de 20 cm, la punta va a unos 7 cm/s por eje.
  *
- * Modelo medido el 10/11/2026 con los motores reacomodados y menos masa en la punta (barrido
- * sin correccion, ajuste entre 10 y 135-145 grados), ya pasado a los pulsos de servos[]:
- * - hombro: servo = 0,9701 x angulo + 7,93 +- 3,69 (residuo rms 1,32 grados).
- * - codo:   servo = 0,9096 x angulo + 6,85 +- 2,14 (residuo rms 0,93 grados).
- * Maximos: hombro 145 (a ~152 grados el brazo pisa su final de carrera); codo 170 (el servo
- * queda en ~164, con lugar para la correccion antes de 180).
+ * El servo sale de la tabla lazo_tabla (ver lazo_modelo); b y g son la recta que mejor la
+ * aproxima y se usan solo para pasar grados de servo a grados de articulacion al arrancar.
+ * Medido el 16/11/2026 a la tarde, dos barridos por eje (a la manana el codo daba b = -0,39:
+ * se corrio despues de una oscilacion fuerte):
+ * - hombro: servo = 0,902 x angulo + 0,03; juego (bajando - subiendo) de 2 a 6 grados de
+ *   articulacion, promedio 4: juego = 1,8 grados de servo para cada lado.
+ * - codo:   servo = 0,895 x angulo + 7,3; juego de 1 a 3,5, promedio 2,5: juego = 1,1.
+ *   En servo 0 (pulso 2650 us, invertido) el codo no repite la posicion: no mandarlo debajo
+ *   de ~5 grados.
+ * (Anteriores: 15/11 hombro 0,9528 / -0,98, codo 0,8901 / 6,72; 10/11 hombro 0,9701 / 7,93,
+ * codo 0,9096 / 6,85.)
+ * Maximos: 180 en los dos (pedido del usuario el 15/11, para probar a mano). Sin finales de
+ * carrera nada corta si el brazo pega contra un tope: lo cuida el operador.
  * Juego: el del barrido incluye el atraso del brazo moviendose a 10 grados/s y al llegar lo
  * sobrecompensa. Ver README (ajuste de juego, p y k).
  * Dither apagado (1 grado casi no cambio nada).
+ * Ajuste del 16/11/2026 para ir rapido (vel 50) con "mover": 5 movimientos de 20 a 70
+ * grados con los dos ejes juntos, cada valor dos o mas veces.
+ * - km = 0 en los dos (sin correccion lenta en marcha): en el hombro, con km = 5 se pasaba
+ *   de 5 a 14 grados y a veces quedaba oscilando +-7; con km = 0, de 1,5 a 3,4 y nunca
+ *   oscilo. En el codo bajo el sobrepaso de 2,5 a 0,9 grados.
+ * - Hombro p = 3: con 5 y 8 a veces oscilaba; con 2 llega mas atrasado.
+ * - Hombro acel 60: con 100 se pasa de 4 a 19 grados (el brazo entero tiene mucha inercia).
+ * - Codo p = 15, k = 10, acel 100.
+ * Resultado: hombro llega con 1,5 a 3 grados de sobrepaso y 3,5 grados rms de atraso en
+ * marcha; codo con ~1 grado de sobrepaso y 1,3 rms.
+ * Despues, con la tabla, se priorizo ir recto y despacio ("ir" a 15 mm/s por un
+ * cuadrilatero de (271,204) (374,114) (121,372) (-12,339), dos vueltas por valor):
+ * - km = 1 en los dos: punta a 5,0-5,2 mm rms y 15-16 mm de maximo; con km = 0, 7,3-7,7
+ *   rms y 19-20 de maximo. Con km = 5 o 10 oscilaba 30-40 grados: no subirlo de 2.
+ * - Hombro k = 5 (con 10 a veces quedaba oscilando al llegar), juego 1,8; codo juego 1,1.
+ * - vel 30 (el usuario prefiere lento); los maximos de la punta salen al arrancar cada lado,
+ *   cuando el hombro cambia de sentido y se atrasa por el juego (1,5 a 3 grados).
+ * (Ajuste anterior, 11/11, con "ir" a 30 mm/s: hombro p 5, codo p 15, k 10 en los dos.)
  */
 static lazo_t lazos[2] = {
-	{.activo = 0, .b = 793, .g = 9701, .max = 14500, .vel = 10, .acel = 20, .escala = 1, .k = 10, .p = 10,
+	{.activo = 0, .b = 3, .g = 9020, .max = 18000, .vel = 30, .acel = 60, .escala = 1, .k = 5, .km = 1, .p = 3,
+	 .juego = 180, .dither = 0},
+	{.activo = 0, .b = 730, .g = 8950, .max = 18000, .vel = 30, .acel = 100, .escala = 1, .k = 10, .km = 1, .p = 15,
 	 .juego = 110, .dither = 0},
-	{.activo = 0, .b = 685, .g = 9096, .max = 17000, .vel = 10, .acel = 20, .escala = 1, .k = 10, .p = 10,
-	 .juego = 90, .dither = 0},
 };
 static uint32_t lazo_ultimo = 0;	///< Instante [ms] del ultimo ciclo de los lazos.
 static uint8_t lazo_log = 0;		///< 1 = cada ciclo de un lazo activo imprime una linea "L,..." para analizar.
@@ -386,6 +432,74 @@ static void servo_aplicar(servo_t *s)
 		s->activo = 1;
 	}
 	__enable_irq();
+}
+
+/*
+ * Rampa del comando "servo <nombre> <angulo>": en vez de saltar al angulo, el servo va con
+ * perfil trapezoidal (acelera, va a servo_vel y frena) para no dar golpes al brazo.
+ */
+/* Con 10 grados/s el servo avanza como mucho 0,2 grados por pulso (cada 20 ms); al arrancar
+ * y al frenar, de a 0,008 grados mas por pulso. */
+static uint8_t servo_vel = 10;		///< Velocidad maxima de la rampa [grados/s].
+static uint8_t servo_acel = 20;		///< Aceleracion y frenado de la rampa [grados/s2].
+static uint8_t srv_rampa[3];		///< 1 mientras el servo va hacia srv_obj.
+static uint16_t srv_obj[3];			///< Angulo pedido [decimas de grado].
+static float srv_pos[3];			///< Angulo actual de la rampa [decimas de grado].
+static float srv_v[3];				///< Velocidad actual de la rampa [decimas por ciclo de 20 ms].
+
+/**
+ * @brief Un ciclo (20 ms) de la rampa de los servos movidos con "servo <nombre> <angulo>".
+ *
+ * Misma rampa que la del lazo: si la distancia para frenar (v^2 / 2a) ya alcanza lo que
+ * falta, frena; si no, acelera hasta servo_vel. En decimas por ciclo de 20 ms:
+ * vel grados/s -> 0,2 x vel;  acel grados/s2 -> 10 x 0,02 x 0,02 x acel = 0,004 x acel.
+ * Se corta sola si el servo se apago (servo off, parada) o si lo tomo el lazo o el homing.
+ * La llama lazo_actualizar(), que corre cada 20 ms en el loop y en los comandos "live".
+ */
+static void servo_rampa_ciclo(void)
+{
+	for (int i = 0; i < 3; i++) {
+		if (!srv_rampa[i]) {
+			continue;
+		}
+		if (!servos[i].activo || (i < 2 && (lazos[i].activo || homing[i]))) {
+			srv_rampa[i] = 0;
+			continue;
+		}
+		float paso = 0.2f * servo_vel;
+		float a = 0.004f * servo_acel;
+		float falta = (float)srv_obj[i] - srv_pos[i];
+		float s = (falta > 0) ? 1.0f : -1.0f;
+		float falta_abs = falta * s;
+		float v_abs = (srv_v[i] < 0) ? -srv_v[i] : srv_v[i];
+		if (falta_abs < 0.5f && v_abs <= a) {
+			srv_pos[i] = srv_obj[i];		/* llego */
+			srv_v[i] = 0;
+			srv_rampa[i] = 0;
+		} else {
+			if (srv_v[i] * s < 0 || srv_v[i] * srv_v[i] / (2 * a) < falta_abs) {
+				srv_v[i] += s * a;			/* acelerar hacia el objetivo (o frenar si iba al reves) */
+				if (srv_v[i] > paso) {
+					srv_v[i] = paso;
+				} else if (srv_v[i] < -paso) {
+					srv_v[i] = -paso;
+				}
+			} else {
+				srv_v[i] -= s * a;			/* frenar para llegar justo */
+				if (srv_v[i] * s < a) {
+					srv_v[i] = s * a;		/* no frenar del todo antes de llegar */
+				}
+			}
+			srv_pos[i] += srv_v[i];
+			if ((srv_obj[i] - srv_pos[i]) * s < 0) {
+				srv_pos[i] = srv_obj[i];	/* se paso por redondeo */
+				srv_v[i] = 0;
+				srv_rampa[i] = 0;
+			}
+		}
+		servos[i].decimas = (uint16_t)(srv_pos[i] + 0.5f);
+		servo_aplicar(&servos[i]);
+	}
 }
 
 /* ============================================================================= I2C */
@@ -593,6 +707,69 @@ static int i2c_leer(I2C_TypeDef *i2c, uint8_t dir, uint8_t reg, uint8_t *datos, 
 }
 
 /**
+ * @brief Lee un byte de un esclavo I2C sin registros (como el PCF8574): START, direccion +
+ *        lectura y un byte con NACK y STOP.
+ * @param i2c periferico (I2C1 o I2C2).
+ * @param dir direccion de 7 bits del esclavo.
+ * @param dato donde se deja el byte leido.
+ * @return 1 si leyo bien; 0 si el esclavo no respondio o el bus no termino a tiempo.
+ */
+static int i2c_leer_byte(I2C_TypeDef *i2c, uint8_t dir, uint8_t *dato)
+{
+	if (i2c->SR2 & I2C_SR2_BUSY) {		/* bus ocupado sin que estemos transmitiendo: trabado */
+		i2c_recuperar(i2c);
+	}
+	i2c->CR1 |= I2C_CR1_START;
+	if (!i2c_esperar(i2c, I2C_SR1_SB)) return i2c_error(i2c);
+	i2c->DR = (dir << 1) | 1;		/* direccion + lectura */
+	if (!i2c_esperar(i2c, I2C_SR1_ADDR)) return i2c_error(i2c);
+	i2c->CR1 &= ~I2C_CR1_ACK;		/* un byte: NACK y STOP antes de que llegue */
+	__disable_irq();
+	(void)i2c->SR2;
+	i2c->CR1 |= I2C_CR1_STOP;
+	__enable_irq();
+	if (!i2c_esperar(i2c, I2C_SR1_RXNE)) return i2c_error(i2c);
+	*dato = i2c->DR;
+	for (uint32_t i = 0; i < 100000 && (i2c->CR1 & I2C_CR1_STOP); i++) {
+	}
+	return 1;
+}
+
+/**
+ * @brief Escribe n registros seguidos de un esclavo I2C, desde el registro reg.
+ *
+ * Con n = 0 manda un solo byte (reg): sirve para esclavos sin registros, como el PCF8574.
+ * @param i2c periferico (I2C1 o I2C2).
+ * @param dir direccion de 7 bits del esclavo.
+ * @param reg primer registro a escribir.
+ * @param datos bytes a escribir.
+ * @param n cantidad de bytes (0 = solo reg).
+ * @return 1 si escribio bien; 0 si el esclavo no respondio o el bus no termino a tiempo.
+ */
+static int i2c_escribir(I2C_TypeDef *i2c, uint8_t dir, uint8_t reg, const uint8_t *datos, uint8_t n)
+{
+	if (i2c->SR2 & I2C_SR2_BUSY) {		/* bus ocupado sin que estemos transmitiendo: trabado */
+		i2c_recuperar(i2c);
+	}
+	i2c->CR1 |= I2C_CR1_START;
+	if (!i2c_esperar(i2c, I2C_SR1_SB)) return i2c_error(i2c);
+	i2c->DR = dir << 1;				/* direccion + escritura */
+	if (!i2c_esperar(i2c, I2C_SR1_ADDR)) return i2c_error(i2c);
+	(void)i2c->SR2;					/* leer SR1 y SR2 borra ADDR */
+	i2c->DR = reg;
+	for (uint8_t i = 0; i < n; i++) {
+		if (!i2c_esperar(i2c, I2C_SR1_TXE)) return i2c_error(i2c);
+		i2c->DR = datos[i];
+	}
+	if (!i2c_esperar(i2c, I2C_SR1_BTF)) return i2c_error(i2c);
+	i2c->CR1 |= I2C_CR1_STOP;
+	for (uint32_t i = 0; i < 100000 && (i2c->CR1 & I2C_CR1_STOP); i++) {
+	}
+	return 1;
+}
+
+
+/**
  * @brief Lee un encoder AS5600: angulo crudo y estado del iman.
  *
  * Lee de una vez STATUS (0x0B) y RAW ANGLE (0x0C-0x0D, 12 bits: 0..4095 = una vuelta).
@@ -647,24 +824,29 @@ static int32_t pote_decimas(int i, uint16_t raw)
 
 /* ============================================================== FINALES DE CARRERA */
 
+static void ext_emergencia(void);
+
 /**
- * @brief Confirma los flancos que marco la interrupcion y, cuando un final se pulsa, pone
- *        el cero de su encoder.
+ * @brief Lee el PCF8574 (finales de hombro y codo, boton de emergencia) cada PCF_PERIODO
+ *        ms; corta los servos si se toca un final y, cuando uno se pulsa, pone el cero.
  *
- * Normal cerrados a GND con pull-up: el pin en 1 es pulsado (o cable cortado, que asi
- * tambien se toma como tope).
+ * Los finales son normal cerrados a GND con pull-up de 10 kΩ a 3,3 V: el bit en 1 es pulsado
+ * (o cable cortado, que asi tambien se toma como tope). El boton de emergencia (P7) es normal
+ * abierto a GND: 0 = apretado.
  *
- * Reparto del trabajo:
- * - La interrupcion EXTI solo anota que hubo un flanco y cuando (fin_pendiente, fin_flanco).
- *   Cada rebote vuelve a anotar el tiempo, asi que el plazo se reinicia solo.
- * - Esta funcion, desde el loop, espera 20 ms sin flancos (antirrebote), lee el pin y, si
- *   quedo pulsado, lee el AS5600 y fija el cero. La lectura I2C se hace aca y no en la
- *   interrupcion: tarda casi 1 ms y podria cortar a la mitad otra lectura del mismo bus.
- *   Asi el I2C se usa siempre desde un solo lugar (el loop) y nunca se pisa.
+ * - Parada: un final en 1 en dos lecturas seguidas (5 a 10 ms), estando libre, sin homing en
+ *   ese eje y con algun PWM andando, corta los PWM de los tres servos y anota parada; el aviso
+ *   y el apagado de los lazos los hace parada_revisar(). El boton corta servos y motores.
+ * - Antirrebote: el estado (fin_pulsado) cambia cuando la lectura se mantiene 20 ms.
+ * - Al pasar a pulsado durante el homing pone el cero y avisa: "fin hombro: cero en raw=1234".
+ *   Fuera del homing solo avisa "fin hombro: pulsado": el cero esta guardado y un falso
+ *   contacto en el cable lo correria (paso con el brazo a 138 y a 152 grados).
  *
- * Al pasar a pulsado durante el homing pone el cero y avisa: "fin hombro: cero en raw=1234".
- * Fuera del homing solo avisa "fin hombro: pulsado": el cero esta guardado y un falso
- * contacto en el cable lo correria (paso con el brazo a 138 y a 152 grados).
+ * Sin el PCF8574 (no conectado o sin responder) no hay finales ni boton: fin_pulsado queda en
+ * 0, no hay parada por final y el homing no arranca. El lazo anda igual con los ceros
+ * guardados (pote_cero). Se avisa una vez cuando deja de responder y cuando vuelve.
+ * Antes los finales iban directo a PB12 y PB13 con interrupcion; con la PCB nueva PB12 es el
+ * final axial del extremo y PB13 el SCK del CAN.
  * @return 1 si escribio un aviso en la consola; 0 si no.
  */
 static int finales_revisar(void)
@@ -672,30 +854,73 @@ static int finales_revisar(void)
 	int aviso = 0;
 	uint16_t raw;
 	const char *iman;
-	char resp[96];
+	char resp[112];
+	uint8_t v;
+
+	if ((uint32_t)(ms - pcf_revisado) < PCF_PERIODO) {
+		return 0;
+	}
+	pcf_revisado = ms;
+	if (!i2c_leer_byte(I2C1, PCF_DIR, &v)) {
+		if (pcf_ok) {
+			pcf_ok = 0;
+			fin_pulsado[0] = fin_pulsado[1] = 0;
+			fin_alto[0] = fin_alto[1] = 0;
+			enviar("\r\nfin: el PCF8574 no responde; sin finales de hombro y codo ni boton de emergencia");
+			aviso = 1;
+		}
+		return aviso;
+	}
+	if (!pcf_ok) {
+		/* Recien aparece (o al arrancar): todos los pines en 1, que es como el PCF8574 los lee
+		 * como entradas, y los LEDs de P0..P3 (activos en bajo) apagados. */
+		pcf_ok = 1;
+		i2c_escribir(I2C1, PCF_DIR, 0xFF, NULL, 0);
+		for (int i = 0; i < 2; i++) {
+			fin_pulsado[i] = (v >> (PCF_FIN0 + i)) & 1;	/* estado inicial, sin aviso ni cero */
+			fin_desde[i] = ms;
+		}
+		if (ms > 1000) {
+			enviar("\r\nfin: PCF8574 conectado");
+			aviso = 1;
+		}
+	}
+
+	/* Boton de emergencia: al apretarlo corta servos y motores y avisa; mientras siga
+	 * apretado, los servos no se pueden volver a encender. */
+	static uint8_t emerg_antes = 0;
+	uint8_t emerg = (v & (1 << PCF_EMERG)) == 0;
+	if (emerg) {
+		TIM3->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC2E);
+		TIM4->CCER &= ~TIM_CCER_CC1E;
+		if (!emerg_antes) {
+			ext_emergencia();
+			parada = 3;
+		}
+	}
+	emerg_antes = emerg;
 
 	for (int i = 0; i < 2; i++) {
-		if (!fin_pendiente[i]) {
-			continue;				/* no hubo flancos */
+		uint8_t pin = (v >> (PCF_FIN0 + i)) & 1;	/* 1 = pulsado */
+
+		/* Parada: en homing el final se toca a proposito, no hay parada para ese eje. */
+		fin_alto[i] = (!fin_pulsado[i] && pin) ? ((fin_alto[i] < 255) ? fin_alto[i] + 1 : 255) : 0;
+		if (fin_alto[i] == 2 && !homing[i] && ((TIM3->CCER & (TIM_CCER_CC1E | TIM_CCER_CC2E)) || (TIM4->CCER & TIM_CCER_CC1E))) {
+			TIM3->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC2E);
+			TIM4->CCER &= ~TIM_CCER_CC1E;
+			parada = i + 1;
 		}
 
-		/* Antirrebote: 20 ms sin flancos. Se mira y se borra la marca con las
-		 * interrupciones apagadas, para no perder un flanco que llegue justo en el medio. */
-		__disable_irq();
-		int estable = (uint32_t)(ms - fin_flanco[i]) >= 20;
-		if (estable) {
-			fin_pendiente[i] = 0;
-		}
-		__enable_irq();
-		if (!estable) {
+		/* Antirrebote: 20 ms con la lectura distinta del estado. */
+		if (pin == fin_pulsado[i]) {
+			fin_desde[i] = ms;
 			continue;
 		}
-
-		uint8_t pin = (GPIOB->IDR >> fin_pin[i]) & 1;	/* 1 = pulsado */
-		if (pin == fin_pulsado[i]) {
-			continue;				/* fue un rebote y volvio al mismo estado */
+		if ((uint32_t)(ms - fin_desde[i]) < 20) {
+			continue;
 		}
 		fin_pulsado[i] = pin;
+		fin_desde[i] = ms;
 		if (!pin) {
 			continue;				/* se libero: no hay nada que hacer */
 		}
@@ -749,8 +974,12 @@ static int parada_revisar(void)
 	lazos[1].activo = 0;
 	homing[0] = 0;
 	homing[1] = 0;
-	snprintf(resp, sizeof(resp), "\r\nPARADA DE EMERGENCIA: final del %s; PWM apagados",
-			 pote_nombre[parada - 1]);
+	if (parada == 3) {
+		snprintf(resp, sizeof(resp), "\r\nPARADA DE EMERGENCIA: boton; PWM y motores apagados");
+	} else {
+		snprintf(resp, sizeof(resp), "\r\nPARADA DE EMERGENCIA: final del %s; PWM apagados",
+				 pote_nombre[parada - 1]);
+	}
 	enviar(resp);
 	parada = 0;		/* atendida: ya se pueden volver a encender los servos */
 	return 1;
@@ -769,15 +998,35 @@ static void texto_decimas(char *txt, int32_t d)
 }
 
 /**
- * @brief Servo que corresponde a un angulo de la articulacion segun el modelo absoluto,
- *        sin juego: b + g x angulo.
- * @param l lazo del eje (con b y g).
+ * @brief Angulo de la articulacion [centesimas] con el servo en 0, 10, 20 ... 120 grados,
+ *        a mitad de camino entre subiendo y bajando (el juego lo agrega comp).
+ *
+ * Medido el 16/11/2026 con dos barridos por eje. La recta b + g x angulo dejaba 2 grados
+ * rms de error (la punta se iba ~10 mm de la recta): el servo no es lineal. En 0 y 120
+ * solo hay un sentido medido; se les sumo o resto la mitad del juego promedio.
+ */
+static const int16_t lazo_tabla[2][13] = {
+	{-100, 980, 2160, 3290, 4440, 5690, 6820, 7940, 8915, 10040, 11070, 12080, 13020},	/* hombro */
+	{-1060, 75, 1210, 2485, 3810, 5070, 6225, 7160, 8060, 9095, 10270, 11420, 12455},	/* codo */
+};
+
+/**
+ * @brief Servo que corresponde a un angulo de la articulacion, sin juego.
+ *
+ * Interpola en lazo_tabla (un tramo cada 10 grados de servo). Fuera de la tabla sigue con
+ * la pendiente del ultimo tramo.
+ * @param l lazo del eje.
  * @param q angulo de la articulacion [centesimas de grado].
  * @return angulo del servo [centesimas de grado].
  */
 static int32_t lazo_modelo(const lazo_t *l, int32_t q)
 {
-	return l->b + q * l->g / 10000;
+	const int16_t *t = lazo_tabla[l - lazos];
+	int k = 0;
+	while (k < 11 && q >= t[k + 1]) {
+		k++;
+	}
+	return k * 1000 + (q - t[k]) * 1000 / (t[k + 1] - t[k]);
 }
 
 /**
@@ -799,6 +1048,9 @@ static const char *servo_encender(int i, int32_t medido)
 		return "el encoder marca fuera del recorrido (cero corrido o brazo fuera de lugar): no se enciende";
 	}
 	int32_t s = lazo_modelo(&lazos[i], medido);
+	if (s < 0 && s >= -300) {
+		s = 0;		/* hasta 3 grados bajo 0: es el error del modelo cerca del extremo del servo */
+	}
 	if (s < 0 || s > 18000) {
 		return "el modelo da un servo fuera de 0..180: no se enciende";
 	}
@@ -986,8 +1238,8 @@ typedef struct {
 } tray_t;
 
 static tray_t tray = {0};
-static uint8_t tray_vel = 30;	///< Velocidad de "ir" [mm/s] (la baja si algun eje pasaria de TRAY_EJE_MAX).
-static uint8_t tray_acel = 60;	///< Aceleracion y frenado de "ir" [mm/s2].
+static uint8_t tray_vel = 15;	///< Velocidad de "ir" [mm/s] (la baja si algun eje pasaria de TRAY_EJE_MAX).
+static uint8_t tray_acel = 30;	///< Aceleracion y frenado de "ir" [mm/s2].
 
 /**
  * @brief Un ciclo del recorrido en linea recta: avanza s con la rampa y pone la referencia
@@ -1079,6 +1331,7 @@ static int lazo_actualizar(void)
 		return 0;
 	}
 	lazo_ultimo = ms;	/* si el loop estuvo trabado, sigue de a un ciclo: no recupera de golpe */
+	servo_rampa_ciclo();
 	int aviso = tray_avanzar();
 
 	for (int i = 0; i < 2; i++) {
@@ -1092,6 +1345,16 @@ static int lazo_actualizar(void)
 			continue;
 		}
 		int32_t medido = pote_decimas(i, raw) * 10;	/* centesimas */
+
+		/* 2. Lectura falsa: mas de 15 grados en 20 ms (750 grados/s) no lo hace ningun eje.
+		 *    Se vio en el codo una lectura de -133,8 con el brazo en 80,8: cargaba la correccion
+		 *    lenta al tope y el eje se pasaba 7 grados. Se descartan hasta 3 seguidas; si sigue,
+		 *    es real (por ejemplo, alguien movio el brazo con la mano) y se acepta. */
+		if (labs(medido - l->anterior) > 1500 && l->saltos < 3) {
+			l->saltos++;
+			continue;
+		}
+		l->saltos = 0;
 		l->anterior = medido;
 
 		/* 3. Rampa trapezoidal, en centesimas por ciclo de 20 ms:
@@ -1157,11 +1420,23 @@ static int lazo_actualizar(void)
 		 *     Solo mientras la referencia se mueve: quieto en el objetivo queda congelada con
 		 *     lo que junto (lo que hace falta para sostener el peso). Si seguia acumulando, el
 		 *     eje pegado por rozamiento se soltaba de golpe y se pasaba del otro lado: el
-		 *     hombro oscilaba ~2,4 grados cada ~3 s en el destino. */
+		 *     hombro oscilaba ~2,4 grados cada ~3 s en el destino.
+		 *     Excepcion: el primer segundo despues de llegar (asentar) sigue sumando. Lo que junto
+		 *     en marcha incluye lo que hacia falta para empujar la inercia; al llegar rapido
+		 *     (vel 50) sobraba y el eje quedaba 2 a 4 grados corrido. Un segundo alcanza para
+		 *     sacarlo y es poco para que arranque la oscilacion por rozamiento.
+		 *     En marcha usa km y al llegar k: en el hombro a vel 50, lo que se junta en marcha
+		 *     es el atraso por inercia y al frenar sobra (sin lazo se pasaba 2 a 4 grados; con
+		 *     km = k = 5, de 5 a 14 y a veces quedaba oscilando). */
 		int32_t error = l->ref - medido;
 		int quieto = (avance == 0 && l->ref == l->objetivo);
-		if (!quieto && labs(error) > 30) {
-			l->integ += error * l->k / 100;
+		if (!quieto) {
+			l->asentar = LAZO_ASENTAR;
+		} else if (l->asentar > 0) {
+			l->asentar--;
+		}
+		if ((!quieto || l->asentar > 0) && labs(error) > 30) {
+			l->integ += error * (quieto ? l->k : l->km) / 100;
 			if (l->integ > LAZO_INTEG_MAX) {
 				l->integ = LAZO_INTEG_MAX;
 			} else if (l->integ < -LAZO_INTEG_MAX) {
@@ -1225,7 +1500,7 @@ static const char *lazo_iniciar(int i, int32_t objetivo)
 	const char *iman;
 
 	if (objetivo > l->max) {
-		return (i == 0) ? "el hombro llega hasta 145" : "el codo llega hasta 170";
+		return "pasa del maximo del eje (lazos[].max, 180 grados)";
 	}
 	if (!l->activo) {
 		if (!pote_con_cero[i]) {
@@ -1259,6 +1534,8 @@ static const char *lazo_iniciar(int i, int32_t objetivo)
 		l->integ = integ;
 		l->sentido = (l->comp > 0) ? 1 : (l->comp < 0) ? -1 : 0;
 		l->anterior = medido;
+		l->saltos = 0;
+		l->asentar = 0;
 		l->ref = medido;
 		l->servo = servos[i].decimas * 10;
 		l->ref_f = l->ref;
@@ -1326,6 +1603,9 @@ static const char *homing_iniciar(int i)
 	const char *iman;
 	const char *error;
 
+	if (!pcf_ok) {
+		return "sin finales de carrera (el PCF8574 no responde): no hay homing; el lazo usa los ceros guardados";
+	}
 	if (!as5600_leer(pote_bus[i], &raw, &iman)) {
 		return "el encoder no responde";
 	}
@@ -1416,7 +1696,7 @@ static int homing_actualizar(void)
 		switch (homing[i]) {
 		case 1:
 			/* fin_pulsado tambien: si el antirrebote ya lo confirmo, fin_alto volvio a 0. */
-			if (fin_alto[i] >= 3 || fin_pulsado[i]) {
+			if (fin_alto[i] >= 2 || fin_pulsado[i]) {
 				homing[i] = 2;
 				homing_cuenta[i] = 0;
 			} else if (servos[i].decimas == 0) {
@@ -1505,7 +1785,8 @@ static void cmd_help(void)
 	enviar("help                              esta lista\r\n");
 	enviar("led [on|off]                      prende o apaga el LED; sin dato, su estado\r\n");
 	enviar("servo                             estado de los servos\r\n");
-	enviar("servo <nombre> <0..180>           mueve el servo a ese angulo\r\n");
+	enviar("servo <nombre> <0..180>           va a ese angulo acelerando y frenando (rampa)\r\n");
+	enviar("servo vel <1..90> | acel <1..255> velocidad [grados/s] (10) y aceleracion [grados/s2] (20)\r\n");
 	enviar("servo <nombre> off                apaga el PWM del servo\r\n");
 	enviar("servo <nombre> pulso <min> <max>  pulso en us para 0 y 180 grados\r\n");
 	enviar("servo <nombre> invertir           da vuelta el sentido (con el servo apagado)\r\n");
@@ -1517,20 +1798,22 @@ static void cmd_help(void)
 	enviar("i2c                               diagnostico de los buses I2C\r\n");
 	enviar("fin                               estado de los finales de carrera\r\n");
 	enviar("lazo                              estado del control angular\r\n");
-	enviar("lazo <hombro|codo> <3..170>       lleva el eje a ese angulo en rampa\r\n");
+	enviar("lazo <hombro|codo> <0..180>       lleva el eje a ese angulo en rampa\r\n");
 	enviar("lazo <hombro|codo> off            apaga el lazo (el servo queda quieto)\r\n");
 	enviar("lazo <hombro|codo> vel <1..60>    velocidad maxima en grados/s\r\n");
 	enviar("lazo <hombro|codo> acel <1..200>  aceleracion y frenado en grados/s2\r\n");
-	enviar("lazo <hombro|codo> k <0..20>      correccion lenta, % del error por ciclo\r\n");
+	enviar("lazo <hombro|codo> k <0..20>      correccion lenta al llegar, % del error por ciclo\r\n");
+	enviar("lazo <hombro|codo> km <0..20>     correccion lenta en marcha, % del error por ciclo\r\n");
 	enviar("lazo <hombro|codo> p <0..30>      proporcional, decimas por grado de error\r\n");
 	enviar("lazo <hombro|codo> juego <0..50>  juego a compensar, decimas de grado\r\n");
 	enviar("lazo <hombro|codo> dither <0..20> vibracion contra el rozamiento, decimas\r\n");
 	enviar("lazo log on|off                   cada 20 ms: L,eje,ms,objetivo,ref,medido,servo,comp,integ\r\n");
-	enviar("mover <hombro> <codo>             los dos ejes a la vez (3..170), llegan juntos\r\n");
+	enviar("mover <hombro> <codo>             los dos ejes a la vez (0..180), llegan juntos\r\n");
 	enviar("homing [hombro|codo]              busca el final, pone el cero y queda en 5 grados\r\n");
 	enviar("homing off                        corta el homing (el servo queda donde esta)\r\n");
 	enviar("pos                               posicion de la punta en mm (cinematica directa)\r\n");
 	enviar("ir <x> <y>                        lleva la punta en linea recta a (x, y) mm\r\n");
+	enviar("ir libre <x> <y>                  a (x, y) mm girando los dos ejes juntos (arco, no recta)\r\n");
 	enviar("ir vel <5..100> | acel <10..255>  velocidad [mm/s] y aceleracion [mm/s2] de ir\r\n");
 	enviar("ir off                            corta el recorrido (los ejes quedan donde estan)\r\n");
 	enviar("mot                               posicion de los motores del extremo y finales\r\n");
@@ -1545,6 +1828,8 @@ static void cmd_help(void)
 	enviar("mot giro <-90..90>                gripper a ese angulo [grados, + horario, de a 6]\r\n");
 	enviar("mot cero                          posicion de los dos motores en 0 (gripper en su 0)\r\n");
 	enviar("mot off                           suelta los dos motores\r\n");
+	enviar("tof                               distancia de los dos TOF200C [mm] (reinicia los caidos)\r\n");
+	enviar("tof live                          la misma linea cada 100 ms, cualquier tecla corta\r\n");
 }
 
 /**
@@ -1574,7 +1859,12 @@ static void cmd_led(int argc, const char *const *argv)
  * @brief servo: mueve, apaga o configura un servo, o lista los tres.
  *
  * - servo                           -> una linea por servo con su estado y su pulso.
- * - servo <nombre> <0..180>         -> nombre=angulo (pulso us)
+ * - servo <nombre> <0..180>         -> va al angulo en rampa trapezoidal (servo_vel,
+ *                                      servo_acel): "codo: 60.0 -> 90 a 10 grados/s, llega
+ *                                      en 3.5 s". Hombro y codo apagados se encienden donde
+ *                                      esta el brazo segun el encoder; el gripper apagado
+ *                                      va directo (no tiene encoder).
+ * - servo vel <1..90> / acel <1..255> -> rampa de los tres servos.
  * - servo <nombre> off              -> nombre=off
  * - servo <nombre> pulso <min> <max> -> nombre: pulso min-max us. Si el servo estaba
  *                                      activo, se reaplica su angulo con el pulso nuevo.
@@ -1585,7 +1875,7 @@ static void cmd_led(int argc, const char *const *argv)
  */
 static void cmd_servo(int argc, const char *const *argv)
 {
-	char resp[80];
+	char resp[112];
 	servo_t *s = NULL;
 	int angulo, us_min, us_max;
 
@@ -1593,7 +1883,11 @@ static void cmd_servo(int argc, const char *const *argv)
 	if (argc == 1) {
 		for (int i = 0; i < 3; i++) {
 			const char *sentido = servos[i].invertido ? "invertido" : "directo";
-			if (servos[i].activo) {
+			if (servos[i].activo && srv_rampa[i]) {
+				snprintf(resp, sizeof(resp), "%s=%d.%d yendo a %d.%d (pulso %d-%d us, %s)\r\n", servos[i].nombre,
+						 servos[i].decimas / 10, servos[i].decimas % 10, srv_obj[i] / 10, srv_obj[i] % 10,
+						 servos[i].us_min, servos[i].us_max, sentido);
+			} else if (servos[i].activo) {
 				snprintf(resp, sizeof(resp), "%s=%d.%d (pulso %d-%d us, %s)\r\n", servos[i].nombre,
 						 servos[i].decimas / 10, servos[i].decimas % 10, servos[i].us_min, servos[i].us_max,
 						 sentido);
@@ -1617,6 +1911,23 @@ static void cmd_servo(int argc, const char *const *argv)
 		TIM3->ARR = 1000000 / angulo - 1;
 		TIM4->ARR = 1000000 / angulo - 1;
 		snprintf(resp, sizeof(resp), "PWM de los servos: %d Hz (periodo %lu us)\r\n", angulo, TIM3->ARR + 1);
+		enviar(resp);
+		return;
+	}
+
+	/* servo vel <1..90> | servo acel <1..255>: rampa de "servo <nombre> <angulo>", los tres. */
+	if (argc == 3 && (strcmp(argv[1], "vel") == 0 || strcmp(argv[1], "acel") == 0)) {
+		int vel = (argv[1][0] == 'v');
+		if (!leer_entero(argv[2], 1, vel ? 90 : 255, &angulo)) {
+			enviar(vel ? "ERROR: la velocidad va de 1 a 90 grados/s\r\n" : "ERROR: la aceleracion va de 1 a 255 grados/s2\r\n");
+			return;
+		}
+		if (vel) {
+			servo_vel = angulo;
+		} else {
+			servo_acel = angulo;
+		}
+		snprintf(resp, sizeof(resp), "servo: vel=%d grados/s acel=%d grados/s2\r\n", servo_vel, servo_acel);
 		enviar(resp);
 		return;
 	}
@@ -1649,8 +1960,8 @@ static void cmd_servo(int argc, const char *const *argv)
 		return;
 	}
 
-	/* servo <nombre> <0..180> */
-	if (argc == 3) {
+	/* servo <nombre> <0..180>: con rampa (servo_rampa_ciclo), sin saltar. */
+	if (argc == 3 && strcmp(argv[2], "invertir") != 0) {
 		if (con_lazo || (idx < 2 && homing[idx])) {
 			enviar("ERROR: ese servo lo maneja el lazo o el homing; apagalo con lazo <nombre> off\r\n");
 			return;
@@ -1659,9 +1970,42 @@ static void cmd_servo(int argc, const char *const *argv)
 			enviar("ERROR: el angulo va de 0 a 180\r\n");
 			return;
 		}
-		s->decimas = angulo * 10;
+		/* Punto de partida de la rampa: donde esta el servo. Si esta apagado, hombro y codo
+		 * se encienden donde esta el brazo segun su encoder (servo_encender); el gripper no
+		 * tiene encoder: no se sabe donde esta y va directo al angulo (unico salto). */
+		const char *aviso = "";
+		if (!s->activo) {
+			if (idx < 2) {
+				uint16_t raw;
+				const char *iman;
+				if (!as5600_leer(pote_bus[idx], &raw, &iman)) {
+					enviar("ERROR: el encoder no responde: no se enciende para no saltar\r\n");
+					return;
+				}
+				const char *error = servo_encender(idx, pote_decimas(idx, raw) * 10);
+				if (error != NULL) {
+					snprintf(resp, sizeof(resp), "ERROR: %s\r\n", error);
+					enviar(resp);
+					return;
+				}
+			} else {
+				s->decimas = angulo * 10;
+				aviso = " (estaba apagado: va directo)";
+			}
+		}
+		if (!srv_rampa[idx]) {
+			srv_pos[idx] = s->decimas;		/* si ya iba en rampa, sigue con su velocidad */
+			srv_v[idx] = 0;
+		}
+		srv_obj[idx] = angulo * 10;
+		srv_rampa[idx] = 1;
 		servo_aplicar(s);
-		snprintf(resp, sizeof(resp), "%s=%d (%lu us)\r\n", s->nombre, angulo, *s->ccr);
+		char t[12], tt[12];
+		texto_decimas(t, (int32_t)(srv_pos[idx] + 0.5f));
+		float d = srv_obj[idx] - srv_pos[idx];
+		texto_decimas(tt, (int32_t)(10.0f * rampa_tiempo(((d < 0) ? -d : d) / 10.0f, servo_vel, servo_acel) + 0.5f));
+		snprintf(resp, sizeof(resp), "%s: %s -> %d a %d grados/s, llega en %s s%s\r\n", s->nombre, t, angulo,
+				 servo_vel, tt, aviso);
 		enviar(resp);
 		return;
 	}
@@ -1793,14 +2137,17 @@ static void cmd_pote(int argc, const char *const *argv)
  * @brief fin: estado de los finales de carrera, ya filtrado del rebote.
  *
  * Responde: hombro=libre codo=pulsado axial=libre giro=libre (los dos ultimos son los
- * del extremo, PB14 y PB15).
+ * del extremo, PB12 y PB0). Sin el PCF8574, hombro y codo dicen "sin PCF8574".
  */
 static void cmd_fin(void)
 {
-	char resp[96];
+	char resp[112];
+	const char *t[2];
+	for (int i = 0; i < 2; i++) {
+		t[i] = !pcf_ok ? "sin PCF8574" : fin_pulsado[i] ? "pulsado" : "libre";
+	}
 	snprintf(resp, sizeof(resp), "%s=%s %s=%s axial=%s giro=%s\r\n",
-			 pote_nombre[0], fin_pulsado[0] ? "pulsado" : "libre",
-			 pote_nombre[1], fin_pulsado[1] ? "pulsado" : "libre",
+			 pote_nombre[0], t[0], pote_nombre[1], t[1],
 			 ext_fin[0] ? "pulsado" : "libre", ext_fin[1] ? "pulsado" : "libre");
 	enviar(resp);
 }
@@ -1846,8 +2193,8 @@ static void cmd_lazo(int argc, const char *const *argv)
 						 t1, t2, t3, t4);
 			}
 			enviar(resp);
-			snprintf(resp, sizeof(resp), " vel=%d acel=%d k=%d p=%d juego=%d dither=%d\r\n",
-					 l->vel, l->acel, l->k, l->p, l->juego / 10, l->dither / 10);
+			snprintf(resp, sizeof(resp), " vel=%d acel=%d k=%d km=%d p=%d juego=%d dither=%d\r\n",
+					 l->vel, l->acel, l->k, l->km, l->p, l->juego / 10, l->dither / 10);
 			enviar(resp);
 		}
 		return;
@@ -1894,6 +2241,8 @@ static void cmd_lazo(int argc, const char *const *argv)
 			l->acel = valor;
 		} else if (strcmp(argv[2], "k") == 0 && leer_entero(argv[3], 0, 20, &valor)) {
 			l->k = valor;
+		} else if (strcmp(argv[2], "km") == 0 && leer_entero(argv[3], 0, 20, &valor)) {
+			l->km = valor;
 		} else if (strcmp(argv[2], "p") == 0 && leer_entero(argv[3], 0, 30, &valor)) {
 			l->p = valor;
 		} else if (strcmp(argv[2], "juego") == 0 && leer_entero(argv[3], 0, 50, &valor)) {
@@ -1901,19 +2250,19 @@ static void cmd_lazo(int argc, const char *const *argv)
 		} else if (strcmp(argv[2], "dither") == 0 && leer_entero(argv[3], 0, 20, &valor)) {
 			l->dither = valor * 10;
 		} else {
-			enviar("ERROR: vel 1..60 grados/s | acel 1..200 grados/s2 | k 0..20 % | p 0..30 | juego 0..50 decimas | dither 0..20 decimas\r\n");
+			enviar("ERROR: vel 1..60 grados/s | acel 1..200 grados/s2 | k 0..20 % | km 0..20 % | p 0..30 | juego 0..50 decimas | dither 0..20 decimas\r\n");
 			return;
 		}
-		snprintf(resp, sizeof(resp), "%s: vel=%d acel=%d k=%d p=%d juego=%d dither=%d (decimas)\r\n",
-				 pote_nombre[i], l->vel, l->acel, l->k, l->p, l->juego / 10, l->dither / 10);
+		snprintf(resp, sizeof(resp), "%s: vel=%d acel=%d k=%d km=%d p=%d juego=%d dither=%d (decimas)\r\n",
+				 pote_nombre[i], l->vel, l->acel, l->k, l->km, l->p, l->juego / 10, l->dither / 10);
 		enviar(resp);
 		return;
 	}
 
-	/* lazo <nombre> <3..170> */
+	/* lazo <nombre> <0..180> */
 	if (argc == 3) {
-		if (!leer_entero(argv[2], 3, 170, &valor)) {
-			enviar("ERROR: el angulo va de 3 a 170 (0 es el final de carrera)\r\n");
+		if (!leer_entero(argv[2], 0, 180, &valor)) {
+			enviar("ERROR: el angulo va de 0 a 180\r\n");
 			return;
 		}
 		if (homing[i]) {
@@ -1937,6 +2286,8 @@ static void cmd_lazo(int argc, const char *const *argv)
 	enviar("ERROR: uso: lazo [<nombre> <3..170> | <nombre> off | <nombre> vel|k|juego|dither <valor> | log on|off]\r\n");
 }
 
+static void mover_ejes(const int32_t ang[2], const char *quien);
+
 /**
  * @brief mover <hombro> <codo>: mueve los dos ejes a la vez, con sus lazos, y hace que
  *        lleguen juntos.
@@ -1955,23 +2306,36 @@ static void cmd_lazo(int argc, const char *const *argv)
  */
 static void cmd_mover(int argc, const char *const *argv)
 {
-	char resp[96];
-	char t1[12], t2[12];
 	int ang[2];
+
+	if (argc != 3 || !leer_entero(argv[1], 0, 180, &ang[0]) || !leer_entero(argv[2], 0, 180, &ang[1])) {
+		enviar("ERROR: uso: mover <hombro 0..180> <codo 0..180>\r\n");
+		return;
+	}
+	int32_t q[2] = {ang[0] * 100, ang[1] * 100};
+	mover_ejes(q, "mover");
+}
+
+/**
+ * @brief Lleva los dos ejes a la vez a sus angulos, con sus lazos, para que lleguen juntos
+ *        (lo que hace "mover"; ver cmd_mover). Lo usan "mover" e "ir libre".
+ * @param ang angulo de cada eje [centesimas de grado del lazo].
+ * @param quien nombre del comando para la respuesta ("mover" o "ir libre").
+ */
+static void mover_ejes(const int32_t ang[2], const char *quien)
+{
+	char resp[112];
+	char t1[12], t2[12], o1[12], o2[12];
 	float d[2], t[2];
 	const char *error;
 
-	if (argc != 3 || !leer_entero(argv[1], 3, 170, &ang[0]) || !leer_entero(argv[2], 3, 170, &ang[1])) {
-		enviar("ERROR: uso: mover <hombro 3..170> <codo 3..170>\r\n");
-		return;
-	}
 	/* Revisar los dos antes de arrancar ninguno, para no mover uno solo. */
 	for (int i = 0; i < 2; i++) {
 		if (homing[i]) {
 			enviar("ERROR: hay un eje haciendo homing\r\n");
 			return;
 		}
-		if (ang[i] * 100 > lazos[i].max) {
+		if (ang[i] > lazos[i].max || ang[i] < 0) {
 			snprintf(resp, sizeof(resp), "ERROR: el %s llega hasta %d\r\n", pote_nombre[i], lazos[i].max / 100);
 			enviar(resp);
 			return;
@@ -1984,7 +2348,7 @@ static void cmd_mover(int argc, const char *const *argv)
 	}
 	tray.activo = 0;
 	for (int i = 0; i < 2; i++) {
-		error = lazo_iniciar(i, ang[i] * 100);
+		error = lazo_iniciar(i, ang[i]);
 		if (error != NULL) {
 			lazos[0].activo = 0;	/* que no quede uno solo andando */
 			lazos[1].activo = 0;
@@ -2010,8 +2374,10 @@ static void cmd_mover(int argc, const char *const *argv)
 
 	texto_decimas(t1, lazos[0].ref / 10);
 	texto_decimas(t2, lazos[1].ref / 10);
-	snprintf(resp, sizeof(resp), "mover: hombro %s -> %d, codo %s -> %d, llegan en %d.%d s\r\n",
-			 t1, ang[0], t2, ang[1], (int)(T * 10) / 10, (int)(T * 10) % 10);
+	texto_decimas(o1, ang[0] / 10);
+	texto_decimas(o2, ang[1] / 10);
+	snprintf(resp, sizeof(resp), "%s: hombro %s -> %s, codo %s -> %s, llegan en %d.%d s\r\n",
+			 quien, t1, o1, t2, o2, (int)(T * 10) / 10, (int)(T * 10) % 10);
 	enviar(resp);
 }
 
@@ -2139,6 +2505,9 @@ static void cmd_pos(void)
  * @brief ir: lleva la punta en linea recta hasta una coordenada en mm.
  *
  * - ir <x> <y>         -> recta desde donde esta la referencia de los lazos hasta (x, y).
+ * - ir libre <x> <y>   -> sin recta: cinematica inversa del destino y los dos ejes giran
+ *                         a la vez como con "mover" (la punta hace un arco). Usa vel y
+ *                         acel de cada lazo, no las de "ir".
  * - ir vel <5..100>    -> velocidad de la punta [mm/s] (de fabrica 30).
  * - ir acel <10..255>  -> aceleracion y frenado [mm/s2] (de fabrica 60).
  * - ir off             -> corta el recorrido; los ejes se quedan donde estan.
@@ -2189,8 +2558,33 @@ static void cmd_ir(int argc, const char *const *argv)
 		enviar(resp);
 		return;
 	}
+	/* ir libre <x> <y>: cada eje gira derecho a su angulo (la punta hace un arco). */
+	if (argc == 4 && strcmp(argv[1], "libre") == 0) {
+		if (!leer_entero(argv[2], -450, 450, &x) || !leer_entero(argv[3], -450, 450, &y)) {
+			enviar("ERROR: uso: ir libre <x> <y> (mm)\r\n");
+			return;
+		}
+		/* Lado del codo: el de ahora (la referencia del lazo, o el encoder si esta apagado). */
+		int32_t qc = lazos[1].ref;
+		if (!lazos[1].activo) {
+			uint16_t raw;
+			const char *iman;
+			if (!as5600_leer(pote_bus[1], &raw, &iman)) {
+				enviar("ERROR: el encoder del codo no responde\r\n");
+				return;
+			}
+			qc = pote_decimas(1, raw) * 10;
+		}
+		int lado = (cin_angulo(1, qc) >= 0) ? 1 : -1;
+		if (!cin_inversa(x, y, lado, &q[0], &q[1])) {
+			enviar("ERROR: fuera de alcance o de los limites de los ejes (codo de este lado)\r\n");
+			return;
+		}
+		mover_ejes(q, "ir libre");
+		return;
+	}
 	if (argc != 3 || !leer_entero(argv[1], -450, 450, &x) || !leer_entero(argv[2], -450, 450, &y)) {
-		enviar("ERROR: uso: ir <x> <y> (mm) | ir vel <mm/s> | ir acel <mm/s2> | ir off\r\n");
+		enviar("ERROR: uso: ir <x> <y> (mm) | ir libre <x> <y> | ir vel <mm/s> | ir acel <mm/s2> | ir off\r\n");
 		return;
 	}
 	for (int i = 0; i < 2; i++) {
@@ -2298,10 +2692,11 @@ typedef struct {
 } mot_hw_t;
 
 static const mot_hw_t mot_hw[2] = {
-	/* Los KY estan cruzados en el cableado: el de PB5 mira el disco del motor A y el de PB4 el
-	 * del B (medido: con A frenado y B andando contaba PB4). */
-	{GPIOB, 0, 1, &TIM2->CCR3, 5},		/* A: IN1 PB0, IN2 PB1, ENA PA2, KY PB5 */
-	{GPIOA, 4, 5, &TIM2->CCR4, 4},		/* B: IN3 PA4, IN4 PA5, ENB PA3, KY PB4 */
+	/* Pinout de la PCB central (GUIA_PROTOBOARD, 10/11/2026). En el cableado anterior los KY
+	 * estaban cruzados (PB5 miraba el motor A); con la PCB, ENC_A (PB4) es el del motor A.
+	 * Sin probar todavia: verificarlo con "mot live" girando a mano cada disco. */
+	{GPIOB, 1, 7, &TIM2->CCR1, 4},		/* A: IN1 PB1, IN2 PB7, ENA PA0 (TIM2_CH1), KY PB4 */
+	{GPIOA, 4, 5, &TIM2->CCR2, 5},		/* B: IN3 PA4, IN4 PA5, ENB PA1 (TIM2_CH2), KY PB5 */
 };
 
 static volatile uint32_t mot_pulsos[2];		///< Flancos contados por cada sensor KY, sin signo.
@@ -2368,7 +2763,7 @@ static struct {
 static volatile int8_t mov_desp;			///< Movimiento en curso: +1 baja, -1 sube, 0 nada.
 static volatile int8_t mov_giro;			///< Movimiento en curso: +1 horario, -1 antihorario, 0 nada.
 
-static const uint8_t ext_fin_pin[2] = {14, 15};	///< Finales del extremo en GPIOB: axial (arriba), giro.
+static const uint8_t ext_fin_pin[2] = {12, 0};	///< Finales del extremo en GPIOB: axial FC_Z (arriba), giro FC_ROT.
 static volatile uint8_t ext_fin[2] = {1, 1};	///< 1 = pulsado, filtrado 3 ms. Arranca pulsado hasta leerlo.
 static volatile uint8_t ext_fin_cuenta[2];		///< ms seguidos con el pin distinto del estado filtrado.
 static volatile uint8_t ext_parada;			///< Motivo de la ultima parada (ver mot_actualizar).
@@ -2449,6 +2844,18 @@ static void mot_cortar(int frenar)
 	mov.activo = 0;
 	mov_desp = 0;
 	mov_giro = 0;
+}
+
+/**
+ * @brief Boton de emergencia: frena los dos motores y deja el motivo para el aviso
+ *        (mot_actualizar). La llama finales_revisar() desde el loop.
+ */
+static void ext_emergencia(void)
+{
+	__disable_irq();
+	mot_cortar(1);
+	ext_parada = 7;
+	__enable_irq();
 }
 
 static uint8_t mot_distinto[2];	///< ms seguidos con el KY en un nivel distinto de mot_nivel.
@@ -2575,7 +2982,7 @@ static void mov_controlar(void)
  * @brief Vigila los finales y los sensores del extremo y corre el control de movimiento.
  *        La llama el SysTick cada 1 ms.
  *
- * - Finales: PB14 axial (arriba) y PB15 giro (girando antihorario estando arriba). Normal
+ * - Finales: PB12 axial (arriba) y PB0 giro (girando antihorario estando arriba). Normal
  *   cerrados a GND con pull-up: 1 = pulsado (o cable cortado). Un cambio cuenta si dura 3 ms.
  *   Si el movimiento va hacia un final pulsado, frena los dos motores.
  * - Motor con potencia y sin flancos durante MOT_SIN_PULSOS ms: frena los dos.
@@ -2818,10 +3225,10 @@ static int mot_actualizar(void)
 		return aviso;
 	}
 	if (p) {
-		static const char *const motivo[6] = {
+		static const char *const motivo[7] = {
 			"final axial pulsado", "final de giro pulsado", "motor A sin pulsos del sensor",
 			"motor B sin pulsos del sensor", "gripper en el limite de giro (+-90 grados)",
-			"fondo del recorrido (o falta mot homing)"};
+			"fondo del recorrido (o falta mot homing)", "boton de emergencia"};
 		snprintf(resp, sizeof(resp), "\r\nmot: PARADA: %s; motores frenados; A %+ld B %+ld flancos",
 				 motivo[p - 1], mot_pos[0], mot_pos[1]);
 		enviar(resp);
@@ -3119,6 +3526,351 @@ static void cmd_mot(int argc, const char *const *argv)
 	enviar(resp);
 }
 
+/* ============================================================================= TOF */
+
+/*
+ * Sensores de distancia TOF200C (VL53L0X, laser de tiempo de vuelo, hasta ~2 m): uno en
+ * cada bus I2C, compartido con el AS5600 de ese bus (0x36), los dos en la direccion de
+ * fabrica 0x29. Sin XSHUT: no hace falta cambiarles la direccion porque estan en buses
+ * distintos.
+ *
+ * El VL53L0X no tiene un mapa de registros documentado: ST da una API en C. La secuencia de
+ * tof_iniciar() es la de la libreria de Pololu (VL53L0X.cpp, basada en esa API): ajustes de
+ * fabrica, calibracion de SPAD y calibracion de referencia. Despues mide solo en modo
+ * continuo (una medida tras otra, ~33 ms cada una) y tof_actualizar() lee la ultima.
+ *
+ * Diferencia con Pololu: no recalcula el "timing budget" al desactivar los pasos MSRC y
+ * TCC (eso pide las funciones de timeouts, ~200 lineas); la medida final queda con el
+ * timeout de los ajustes de fabrica.
+ */
+
+#define TOF_DIR 0x29			///< Direccion I2C de fabrica del VL53L0X.
+#define TOF_FUERA 8190			///< Lectura del sensor cuando no ve nada (fuera de rango) [mm].
+#define TOF_ESPERA 100			///< Tiempo maximo de cada espera de la inicializacion [ms].
+#define TOF_PERIODO 10			///< Cada cuanto el loop pregunta si hay medida nueva [ms].
+
+static const char *const tof_nombre[2] = {"tof1", "tof2"};	///< tof1 en I2C1, tof2 en I2C2.
+static I2C_TypeDef *const tof_bus[2] = {I2C1, I2C2};	///< Bus de cada sensor.
+static uint8_t tof_ok[2];			///< 1 = inicializado y midiendo.
+static uint8_t tof_stop[2];			///< "stop variable" que lee la inicializacion y pide el arranque.
+static uint16_t tof_mm[2];			///< Ultima distancia medida [mm] (TOF_FUERA o mas = fuera de rango).
+static uint32_t tof_ms[2];			///< Instante de la ultima medida [ms].
+static uint32_t tof_revisado;		///< Ultima vez que tof_actualizar() pregunto [ms].
+static uint8_t tof_falla;			///< Lo pone cualquier escritura o lectura que falle.
+
+/**
+ * @brief Escribe un registro de 8 bits del VL53L0X. Si falla, prende tof_falla.
+ * @param i sensor (0 = tof1, 1 = tof2).
+ * @param reg registro.
+ * @param v valor.
+ */
+static void tof_esc(int i, uint8_t reg, uint8_t v)
+{
+	if (!i2c_escribir(tof_bus[i], TOF_DIR, reg, &v, 1)) {
+		tof_falla = 1;
+	}
+}
+
+/**
+ * @brief Lee un registro de 8 bits del VL53L0X. Si falla, prende tof_falla y devuelve 0.
+ * @param i sensor (0 = tof1, 1 = tof2).
+ * @param reg registro.
+ * @return valor leido.
+ */
+static uint8_t tof_lee(int i, uint8_t reg)
+{
+	uint8_t v = 0;
+	if (!i2c_leer(tof_bus[i], TOF_DIR, reg, &v, 1)) {
+		tof_falla = 1;
+	}
+	return v;
+}
+
+/**
+ * @brief Espera a que (registro & mascara) sea distinto de 0, hasta TOF_ESPERA ms.
+ * @param i sensor.
+ * @param reg registro.
+ * @param mascara bits a mirar.
+ * @return 1 si se cumplio; 0 si se agoto el tiempo o fallo el bus (prende tof_falla).
+ */
+static int tof_esperar(int i, uint8_t reg, uint8_t mascara)
+{
+	uint32_t tl = ms;
+	while ((tof_lee(i, reg) & mascara) == 0) {
+		if (tof_falla || (uint32_t)(ms - tl) >= TOF_ESPERA) {
+			tof_falla = 1;
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/**
+ * @brief Una calibracion de referencia (VHV o fase) del VL53L0X.
+ * @param i sensor.
+ * @param vhv 0x40 para la de VHV; 0x00 para la de fase.
+ */
+static void tof_calibrar(int i, uint8_t vhv)
+{
+	tof_esc(i, 0x00, 0x01 | vhv);		/* SYSRANGE_START */
+	tof_esperar(i, 0x13, 0x07);			/* RESULT_INTERRUPT_STATUS */
+	tof_esc(i, 0x0B, 0x01);				/* SYSTEM_INTERRUPT_CLEAR */
+	tof_esc(i, 0x00, 0x00);
+}
+
+/** Ajustes de fabrica del VL53L0X (DefaultTuningSettings de la API de ST): pares registro, valor. */
+static const uint8_t tof_ajustes[][2] = {
+	{0xFF, 0x01}, {0x00, 0x00}, {0xFF, 0x00}, {0x09, 0x00}, {0x10, 0x00}, {0x11, 0x00},
+	{0x24, 0x01}, {0x25, 0xFF}, {0x75, 0x00}, {0xFF, 0x01}, {0x4E, 0x2C}, {0x48, 0x00},
+	{0x30, 0x20}, {0xFF, 0x00}, {0x30, 0x09}, {0x54, 0x00}, {0x31, 0x04}, {0x32, 0x03},
+	{0x40, 0x83}, {0x46, 0x25}, {0x60, 0x00}, {0x27, 0x00}, {0x50, 0x06}, {0x51, 0x00},
+	{0x52, 0x96}, {0x56, 0x08}, {0x57, 0x30}, {0x61, 0x00}, {0x62, 0x00}, {0x64, 0x00},
+	{0x65, 0x00}, {0x66, 0xA0}, {0xFF, 0x01}, {0x22, 0x32}, {0x47, 0x14}, {0x49, 0xFF},
+	{0x4A, 0x00}, {0xFF, 0x00}, {0x7A, 0x0A}, {0x7B, 0x00}, {0x78, 0x21}, {0xFF, 0x01},
+	{0x23, 0x34}, {0x42, 0x00}, {0x44, 0xFF}, {0x45, 0x26}, {0x46, 0x05}, {0x40, 0x40},
+	{0x0E, 0x06}, {0x20, 0x1A}, {0x43, 0x40}, {0xFF, 0x00}, {0x34, 0x03}, {0x35, 0x44},
+	{0xFF, 0x01}, {0x31, 0x04}, {0x4B, 0x09}, {0x4C, 0x05}, {0x4D, 0x04}, {0xFF, 0x00},
+	{0x44, 0x00}, {0x45, 0x20}, {0x47, 0x08}, {0x48, 0x28}, {0x67, 0x00}, {0x70, 0x04},
+	{0x71, 0x01}, {0x72, 0xFE}, {0x76, 0x00}, {0x77, 0x00}, {0xFF, 0x01}, {0x0D, 0x01},
+	{0xFF, 0x00}, {0x80, 0x01}, {0x01, 0xF8}, {0xFF, 0x01}, {0x8E, 0x01}, {0x00, 0x01},
+	{0xFF, 0x00}, {0x80, 0x00},
+};
+
+/**
+ * @brief Inicializa un VL53L0X y lo deja midiendo en modo continuo. Bloquea hasta ~0,3 s.
+ *
+ * Pasos (los de Pololu): I/O a 2,8 V, leer la "stop variable", limite de senal 0,25 MCPS,
+ * SPAD de referencia segun lo grabado en fabrica, ajustes de fabrica, interrupcion de
+ * "medida nueva", calibraciones de VHV y de fase, y arranque continuo.
+ * @param i sensor (0 = tof1, 1 = tof2).
+ * @return 1 si quedo midiendo; 0 si no responde, no es un VL53L0X o algo fallo.
+ */
+static int tof_iniciar(int i)
+{
+	tof_ok[i] = 0;
+	tof_falla = 0;
+	if (tof_lee(i, 0xC0) != 0xEE || tof_falla) {	/* IDENTIFICATION_MODEL_ID */
+		return 0;
+	}
+
+	tof_esc(i, 0x89, tof_lee(i, 0x89) | 0x01);	/* VHV_CONFIG_PAD_SCL_SDA__EXTSUP_HV: I/O a 2,8 V */
+	tof_esc(i, 0x88, 0x00);						/* I2C en modo estandar */
+	tof_esc(i, 0x80, 0x01);
+	tof_esc(i, 0xFF, 0x01);
+	tof_esc(i, 0x00, 0x00);
+	tof_stop[i] = tof_lee(i, 0x91);
+	tof_esc(i, 0x00, 0x01);
+	tof_esc(i, 0xFF, 0x00);
+	tof_esc(i, 0x80, 0x00);
+
+	tof_esc(i, 0x60, tof_lee(i, 0x60) | 0x12);	/* MSRC_CONFIG_CONTROL: sin chequeo de limite MSRC y pre-range */
+	uint8_t lim[2] = {0x00, 0x20};				/* FINAL_RANGE_CONFIG_MIN_COUNT_RATE_RTN_LIMIT: 0,25 MCPS (Q9.7) */
+	if (!i2c_escribir(tof_bus[i], TOF_DIR, 0x44, lim, 2)) {
+		tof_falla = 1;
+	}
+	tof_esc(i, 0x01, 0xFF);						/* SYSTEM_SEQUENCE_CONFIG */
+
+	/* Cantidad y tipo de SPAD de referencia grabados en fabrica. */
+	tof_esc(i, 0x80, 0x01);
+	tof_esc(i, 0xFF, 0x01);
+	tof_esc(i, 0x00, 0x00);
+	tof_esc(i, 0xFF, 0x06);
+	tof_esc(i, 0x83, tof_lee(i, 0x83) | 0x04);
+	tof_esc(i, 0xFF, 0x07);
+	tof_esc(i, 0x81, 0x01);
+	tof_esc(i, 0x80, 0x01);
+	tof_esc(i, 0x94, 0x6B);
+	tof_esc(i, 0x83, 0x00);
+	tof_esperar(i, 0x83, 0xFF);
+	tof_esc(i, 0x83, 0x01);
+	uint8_t info = tof_lee(i, 0x92);
+	tof_esc(i, 0x81, 0x00);
+	tof_esc(i, 0xFF, 0x06);
+	tof_esc(i, 0x83, tof_lee(i, 0x83) & ~0x04);
+	tof_esc(i, 0xFF, 0x01);
+	tof_esc(i, 0x00, 0x01);
+	tof_esc(i, 0xFF, 0x00);
+	tof_esc(i, 0x80, 0x00);
+	uint8_t cuenta = info & 0x7F;
+	uint8_t apertura = (info >> 7) & 1;
+
+	/* Habilitar esa cantidad de SPAD, desde el 12 si son de apertura (GLOBAL_CONFIG_SPAD_ENABLES_REF_0..5). */
+	uint8_t mapa[6];
+	if (!i2c_leer(tof_bus[i], TOF_DIR, 0xB0, mapa, 6)) {
+		tof_falla = 1;
+	}
+	tof_esc(i, 0xFF, 0x01);
+	tof_esc(i, 0x4F, 0x00);						/* DYNAMIC_SPAD_REF_EN_START_OFFSET */
+	tof_esc(i, 0x4E, 0x2C);						/* DYNAMIC_SPAD_NUM_REQUESTED_REF_SPAD */
+	tof_esc(i, 0xFF, 0x00);
+	tof_esc(i, 0xB6, 0xB4);						/* GLOBAL_CONFIG_REF_EN_START_SELECT */
+	uint8_t primero = apertura ? 12 : 0;
+	uint8_t habilitados = 0;
+	for (uint8_t k = 0; k < 48; k++) {
+		uint8_t bit = 1 << (k % 8);
+		if (k < primero || habilitados == cuenta) {
+			mapa[k / 8] &= ~bit;
+		} else if (mapa[k / 8] & bit) {
+			habilitados++;
+		}
+	}
+	if (!i2c_escribir(tof_bus[i], TOF_DIR, 0xB0, mapa, 6)) {
+		tof_falla = 1;
+	}
+
+	for (uint32_t k = 0; k < sizeof(tof_ajustes) / sizeof(tof_ajustes[0]); k++) {
+		tof_esc(i, tof_ajustes[k][0], tof_ajustes[k][1]);
+	}
+
+	/* Interrupcion (bit en RESULT_INTERRUPT_STATUS) cuando hay medida nueva. */
+	tof_esc(i, 0x0A, 0x04);						/* SYSTEM_INTERRUPT_CONFIG_GPIO */
+	tof_esc(i, 0x84, tof_lee(i, 0x84) & ~0x10);	/* GPIO_HV_MUX_ACTIVE_HIGH: activo en bajo */
+	tof_esc(i, 0x0B, 0x01);						/* SYSTEM_INTERRUPT_CLEAR */
+
+	tof_esc(i, 0x01, 0xE8);						/* secuencia: sin MSRC ni TCC */
+	tof_esc(i, 0x01, 0x01);
+	tof_calibrar(i, 0x40);						/* VHV */
+	tof_esc(i, 0x01, 0x02);
+	tof_calibrar(i, 0x00);						/* fase */
+	tof_esc(i, 0x01, 0xE8);
+
+	/* Modo continuo: una medida tras otra. */
+	tof_esc(i, 0x80, 0x01);
+	tof_esc(i, 0xFF, 0x01);
+	tof_esc(i, 0x00, 0x00);
+	tof_esc(i, 0x91, tof_stop[i]);
+	tof_esc(i, 0x00, 0x01);
+	tof_esc(i, 0xFF, 0x00);
+	tof_esc(i, 0x80, 0x00);
+	tof_esc(i, 0x00, 0x02);						/* SYSRANGE_START: back-to-back */
+
+	if (tof_falla) {
+		return 0;
+	}
+	tof_mm[i] = TOF_FUERA;
+	tof_ms[i] = ms;
+	tof_ok[i] = 1;
+	return 1;
+}
+
+/**
+ * @brief Lee las medidas nuevas de los sensores que andan. Llamarla seguido desde el loop:
+ *        pregunta cada TOF_PERIODO ms y no espera (un byte por sensor si no hay medida, tres
+ *        transferencias si hay), para no frenar el lazo que comparte el bus.
+ *
+ * Si una lectura falla, el sensor queda marcado como caido; "tof" lo vuelve a iniciar.
+ */
+static void tof_actualizar(void)
+{
+	if ((uint32_t)(ms - tof_revisado) < TOF_PERIODO) {
+		return;
+	}
+	tof_revisado = ms;
+	for (int i = 0; i < 2; i++) {
+		if (!tof_ok[i]) {
+			continue;
+		}
+		tof_falla = 0;
+		if ((tof_lee(i, 0x13) & 0x07) != 0) {		/* RESULT_INTERRUPT_STATUS: medida nueva */
+			uint8_t d[2];
+			if (!i2c_leer(tof_bus[i], TOF_DIR, 0x1E, d, 2)) {	/* RESULT_RANGE_STATUS + 10 */
+				tof_falla = 1;
+			}
+			tof_esc(i, 0x0B, 0x01);					/* SYSTEM_INTERRUPT_CLEAR */
+			if (!tof_falla) {
+				tof_mm[i] = ((uint16_t)d[0] << 8) | d[1];
+				tof_ms[i] = ms;
+			}
+		}
+		if (tof_falla) {
+			tof_ok[i] = 0;
+		}
+	}
+}
+
+/**
+ * @brief Escribe el estado de un sensor: "tof1=123 mm", "tof1=fuera de rango",
+ *        "tof1=sin medida" (no hubo medida nueva en 0,5 s) o "tof1=no responde".
+ * @param txt donde se escribe.
+ * @param n tamano de txt (al menos 32).
+ * @param i sensor.
+ */
+static void tof_texto(char *txt, size_t n, int i)
+{
+	if (!tof_ok[i]) {
+		snprintf(txt, n, "%s=no responde", tof_nombre[i]);
+	} else if ((uint32_t)(ms - tof_ms[i]) > 500) {
+		snprintf(txt, n, "%s=sin medida", tof_nombre[i]);
+	} else if (tof_mm[i] >= TOF_FUERA) {
+		snprintf(txt, n, "%s=fuera de rango", tof_nombre[i]);
+	} else {
+		snprintf(txt, n, "%s=%u mm", tof_nombre[i], tof_mm[i]);
+	}
+}
+
+/**
+ * @brief tof [live]: distancia de los dos sensores TOF200C.
+ *
+ * - tof      -> una linea con los dos: "tof1=123 mm   tof2=no responde". Antes vuelve a
+ *               iniciar los que no andan (bloquea hasta ~0,3 s por sensor).
+ * - tof live -> la misma linea cada 100 ms hasta que llega cualquier tecla.
+ * @param argc cantidad de palabras.
+ * @param argv palabras de la linea.
+ */
+static void cmd_tof(int argc, const char *const *argv)
+{
+	char t[2][40];
+	char resp[96];
+	int live = (argc == 2 && strcmp(argv[1], "live") == 0);
+
+	if (argc > 2 || (argc == 2 && !live)) {
+		enviar("ERROR: uso: tof [live]\r\n");
+		return;
+	}
+	for (int i = 0; i < 2; i++) {
+		if (!tof_ok[i]) {
+			tof_iniciar(i);
+		}
+	}
+	/* Esperar la primera medida de los recien iniciados (~33 ms). Igual que tof_iniciar,
+	 * esto frena el loop: no usar "tof" con el brazo moviendose. */
+	uint32_t t0 = ms;
+	while ((uint32_t)(ms - t0) < 60) {
+		tof_actualizar();
+	}
+	if (!live) {
+		tof_texto(t[0], sizeof(t[0]), 0);
+		tof_texto(t[1], sizeof(t[1]), 1);
+		snprintf(resp, sizeof(resp), "%s   %s\r\n", t[0], t[1]);
+		enviar(resp);
+		return;
+	}
+
+	/* tof live: se queda aca hasta que llegue un byte por la UART. */
+	enviar("tof live: cualquier tecla para salir\r\n");
+	uint32_t tl = ms;
+	while (rx_leer == rx_escribir) {
+		int aviso = parada_revisar();
+		aviso |= finales_revisar();
+		aviso |= homing_actualizar();
+		aviso |= lazo_actualizar();
+		aviso |= mot_actualizar();
+		tof_actualizar();
+		if (aviso) {
+			enviar("\r\n");
+		}
+		if ((uint32_t)(ms - tl) < 100) {
+			continue;
+		}
+		tl += 100;
+		tof_texto(t[0], sizeof(t[0]), 0);
+		tof_texto(t[1], sizeof(t[1]), 1);
+		snprintf(resp, sizeof(resp), "%s   %s\r\n", t[0], t[1]);
+		enviar(resp);
+	}
+	rx_leer = (rx_leer + 1) & (RX_TAM - 1);	/* descartar la tecla que corto */
+}
+
 /**
  * @brief Ejecuta un comando. microrl la llama al apretar Enter, con la linea separada en palabras.
  * @param argc cantidad de palabras.
@@ -3151,6 +3903,8 @@ static int execute(int argc, const char *const *argv)
 		cmd_ir(argc, argv);
 	} else if (strcmp(argv[0], "mot") == 0) {
 		cmd_mot(argc, argv);
+	} else if (strcmp(argv[0], "tof") == 0) {
+		cmd_tof(argc, argv);
 	} else {
 		enviar("ERROR: comando desconocido: ");
 		enviar(argv[0]);
@@ -3162,37 +3916,14 @@ static int execute(int argc, const char *const *argv)
 /* ===================================================================== INTERRUPCION */
 
 /**
- * @brief Interrupcion del SysTick (cada 1 ms): cuenta milisegundos y vigila los finales
- *        para la parada de emergencia.
+ * @brief Interrupcion del SysTick (cada 1 ms): cuenta milisegundos y vigila el extremo.
  *
- * Parada: si un final que estaba libre (estado ya filtrado) aparece pulsado 3 ms seguidos
- * con algun PWM andando, corta ahi mismo los PWM de los tres servos y lo anota en parada;
- * el aviso y el apagado de los lazos los hace parada_revisar() desde el loop.
- * - Los 3 ms filtran pulsos de ruido (en el brazo, la corriente del servo a 15 grados/s
- *   genero un pulso que paraba todo sin que el final se tocara). Un pulsado real sigue
- *   frenando en 3 ms.
- * - "Estaba libre": los rebotes al soltar el final no la disparan, porque mientras tanto
- *   sigue figurando pulsado.
- * - Con los PWM apagados, pulsar un final a mano solo pone el cero.
+ * Los finales de hombro y codo ya no se vigilan aca: estan en el PCF8574, que se lee por
+ * I2C desde el loop (finales_revisar).
  */
 void SysTick_Handler(void)
 {
 	ms++;
-	for (int i = 0; i < 2; i++) {
-		if (!fin_pulsado[i] && (GPIOB->IDR & (1UL << fin_pin[i]))) {
-			if (fin_alto[i] < 255) {
-				fin_alto[i]++;
-			}
-		} else {
-			fin_alto[i] = 0;
-		}
-		/* En homing el final se toca a proposito: no hay parada para ese eje. */
-		if (fin_alto[i] == 3 && !homing[i] && ((TIM3->CCER & (TIM_CCER_CC1E | TIM_CCER_CC2E)) || (TIM4->CCER & TIM_CCER_CC1E))) {
-			TIM3->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC2E);
-			TIM4->CCER &= ~TIM_CCER_CC1E;
-			parada = i + 1;
-		}
-	}
 	ext_vigilar();
 }
 
@@ -3210,27 +3941,6 @@ void USART1_IRQHandler(void)
 		if (siguiente != rx_leer) {
 			rx_buf[rx_escribir] = dato;
 			rx_escribir = siguiente;
-		}
-	}
-}
-
-/**
- * @brief Interrupcion de las lineas EXTI 10 a 15: finales de carrera PB12 (hombro) y
- *        PB13 (codo), en los dos flancos.
- *
- * Anota el flanco y el instante; el antirrebote y el cero los hace finales_revisar()
- * desde el loop. Escribir 1 en PR borra el pedido de esa linea.
- *
- * La parada de emergencia la vigila el SysTick (ver SysTick_Handler).
- */
-void EXTI15_10_IRQHandler(void)
-{
-	for (int i = 0; i < 2; i++) {
-		uint32_t linea = 1UL << fin_pin[i];
-		if (EXTI->PR & linea) {
-			EXTI->PR = linea;
-			fin_flanco[i] = ms;
-			fin_pendiente[i] = 1;
 		}
 	}
 }
@@ -3307,52 +4017,53 @@ int main(void)
 	i2c_iniciar(I2C1);
 	i2c_iniciar(I2C2);
 
-	/* ---- Finales de carrera: PB12 (hombro) y PB13 (codo) como entradas (ya lo son
-	 *      despues del reset) con pull-up interna, e interrupcion en los dos flancos.
-	 *      La linea EXTI n corresponde al pin n: SYSCFG elige de que puerto (1 = GPIOB). ---- */
-	GPIOB->PUPDR |= GPIO_PUPDR_PUPDR12_0 | GPIO_PUPDR_PUPDR13_0;
-	SYSCFG->EXTICR[3] = (SYSCFG->EXTICR[3] & ~(SYSCFG_EXTICR4_EXTI12 | SYSCFG_EXTICR4_EXTI13))
-					  | SYSCFG_EXTICR4_EXTI12_PB | SYSCFG_EXTICR4_EXTI13_PB;
-	EXTI->RTSR |= EXTI_RTSR_TR12 | EXTI_RTSR_TR13;	/* flanco de subida: se pulsa */
-	EXTI->FTSR |= EXTI_FTSR_TR12 | EXTI_FTSR_TR13;	/* flanco de bajada: se libera */
-	EXTI->PR = EXTI_PR_PR12 | EXTI_PR_PR13;			/* borrar pedidos viejos */
-	EXTI->IMR |= EXTI_IMR_MR12 | EXTI_IMR_MR13;
-	NVIC_EnableIRQ(EXTI15_10_IRQn);
-	/* fin_pendiente arranca en 1: a los 20 ms el loop lee el estado inicial, y si un
-	 * final ya esta pulsado al encender, pone el cero igual. */
+	/* ---- Finales de hombro y codo: en el PCF8574 (I2C1), los lee finales_revisar() desde el
+	 *      loop. Si no esta conectado, el resto anda igual (sin finales ni homing). ----
+	 *
+	 * Pines que la PCB nueva reserva y que aca no se tocan (quedan entradas, como despues del
+	 * reset): PA2/PA3/PA12 (RS-485), PA8/PA15/PB13/PB14/PB15 (CAN: SCK, MOSI y CS tienen
+	 * pull-up a 5 V, no se pueden manejar en push-pull) y PA11 (INT del PCF8574). */
 
-	/* ---- Motores del extremo (L298N): IN1 PB0, IN2 PB1, IN3 PA4, IN4 PA5 como salidas en
-	 *      bajo (motores sueltos). ENA PA2 y ENB PA3 en funcion alternativa 1 (TIM2_CH3 y
-	 *      TIM2_CH4): PWM de ~1 kHz, el timer cuenta de a 0,99 us (100 MHz / 99) hasta 999.
+	/* ---- Motores del extremo (L298N): IN1 PB1, IN2 PB7, IN3 PA4, IN4 PA5 como salidas en
+	 *      bajo (motores sueltos). ENA PA0 y ENB PA1 en funcion alternativa 1 (TIM2_CH1 y
+	 *      TIM2_CH2): PWM de ~1 kHz, el timer cuenta de a 0,99 us (100 MHz / 99) hasta 999.
 	 *      1010 Hz y no 1000: asi el SysTick, que muestrea los KY cada 1 ms, no cae siempre
 	 *      en la misma fase del PWM (donde puede haber un pico de conmutacion).
 	 *      Arrancan en 0 % (EN en bajo). ---- */
-	GPIOB->BSRR = GPIO_BSRR_BR0 | GPIO_BSRR_BR1;
+	GPIOB->BSRR = GPIO_BSRR_BR1 | GPIO_BSRR_BR7;
 	GPIOA->BSRR = GPIO_BSRR_BR4 | GPIO_BSRR_BR5;
-	GPIOB->MODER |= GPIO_MODER_MODER0_0 | GPIO_MODER_MODER1_0;
+	GPIOB->MODER |= GPIO_MODER_MODER1_0 | GPIO_MODER_MODER7_0;
 	GPIOA->MODER |= GPIO_MODER_MODER4_0 | GPIO_MODER_MODER5_0;
-	GPIOA->MODER |= GPIO_MODER_MODER2_1 | GPIO_MODER_MODER3_1;
-	GPIOA->AFR[0] |= (1 << GPIO_AFRL_AFSEL2_Pos) | (1 << GPIO_AFRL_AFSEL3_Pos);
+	GPIOA->MODER |= GPIO_MODER_MODER0_1 | GPIO_MODER_MODER1_1;
+	GPIOA->AFR[0] |= (1 << GPIO_AFRL_AFSEL0_Pos) | (1 << GPIO_AFRL_AFSEL1_Pos);
 	TIM2->PSC = 98;
 	TIM2->ARR = MOT_PWM_MAX - 1;
-	TIM2->CCR3 = 0;
-	TIM2->CCR4 = 0;
-	TIM2->CCMR2 = (6 << TIM_CCMR2_OC3M_Pos) | TIM_CCMR2_OC3PE | (6 << TIM_CCMR2_OC4M_Pos) | TIM_CCMR2_OC4PE;
-	TIM2->CCER = TIM_CCER_CC3E | TIM_CCER_CC4E;
+	TIM2->CCR1 = 0;
+	TIM2->CCR2 = 0;
+	TIM2->CCMR1 = (6 << TIM_CCMR1_OC1M_Pos) | TIM_CCMR1_OC1PE | (6 << TIM_CCMR1_OC2M_Pos) | TIM_CCMR1_OC2PE;
+	TIM2->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E;
 	TIM2->EGR = TIM_EGR_UG;
 	TIM2->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;
 
-	/* ---- Sensores KY: PB4 (motor A) y PB5 (motor B) como entradas con pull-up. Los muestrea
-	 *      el SysTick cada 1 ms (mot_muestrear). ---- */
+	/* ---- Sensores KY (ENC_A PB4 = motor A, ENC_B PB5 = motor B) como entradas con pull-up
+	 *      (la placa tiene filtro RC y la pull-up la trae la barrera). Los muestrea el SysTick
+	 *      cada 1 ms (mot_muestrear). ---- */
 	GPIOB->PUPDR |= GPIO_PUPDR_PUPDR4_0 | GPIO_PUPDR_PUPDR5_0;
 	for (volatile int k = 0; k < 1000; k++) {
 	}										/* que la pull-up asiente */
 	mot_nivel[0] = (GPIOB->IDR >> mot_hw[0].ky) & 1;	/* nivel de partida */
 	mot_nivel[1] = (GPIOB->IDR >> mot_hw[1].ky) & 1;
 
-	/* ---- Finales del extremo: PB14 (axial, arriba) y PB15 (giro) como entradas con pull-up.
-	 *      Los lee el SysTick cada 1 ms (ext_vigilar), sin interrupcion. ---- */
-	GPIOB->PUPDR |= GPIO_PUPDR_PUPDR14_0 | GPIO_PUPDR_PUPDR15_0;
+	/* ---- Finales del extremo: FC_Z PB12 (axial, arriba) y FC_ROT PB0 (giro) como entradas
+	 *      con pull-up (la placa ademas trae 10 kΩ a 3,3 V y filtro RC). Los lee el SysTick
+	 *      cada 1 ms (ext_vigilar), sin interrupcion. ---- */
+	GPIOB->PUPDR |= GPIO_PUPDR_PUPDR12_0 | GPIO_PUPDR_PUPDR0_0;
+
+	/* ---- Sensores TOF200C: ya con el I2C y el SysTick andando. Si alguno no responde,
+	 *      queda "no responde" y el comando tof lo vuelve a intentar. El VL53L0X tarda
+	 *      ~2 ms en arrancar despues de alimentarse: el resto del arranque ya lo cubre. ---- */
+	tof_iniciar(0);
+	tof_iniciar(1);
 
 	/* ---- Consola: microrl escribe con enviar() y al Enter llama a execute(). ---- */
 	microrl_init(&rl, enviar);
@@ -3376,6 +4087,7 @@ int main(void)
 		aviso |= homing_actualizar();
 		aviso |= lazo_actualizar();
 		aviso |= mot_actualizar();
+		tof_actualizar();
 		if (aviso) {
 			microrl_insert_char(&rl, KEY_DC2);
 		}
