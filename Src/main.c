@@ -148,7 +148,8 @@ typedef struct {
 	uint8_t vel;		///< Velocidad maxima de la rampa [grados/s].
 	uint8_t acel;		///< Aceleracion y frenado de la rampa [grados/s2].
 	float v;			///< Velocidad actual de la rampa [centesimas de grado por ciclo de 20 ms].
-	float ref_f;		///< ref con decimales, para que la aceleracion chica no se pierda al redondear.
+	float ref_f;		///< Salida de la rampa trapezoidal, con decimales [centesimas].
+	float f1, f2;		///< Las dos etapas del suavizado de ref_f (ver lazo_suave); ref = f2 redondeado.
 	float escala;		///< Multiplica vel y acel (0..1). "mover" lo baja en el eje que recorre menos,
 						///< para que los dos lleguen juntos; "lazo <nombre> <angulo>" lo vuelve a 1.
 	uint8_t k;			///< Ganancia de la correccion lenta al llegar (LAZO_ASENTAR) [% del error por ciclo].
@@ -326,6 +327,8 @@ static lazo_t lazos[2] = {
 	 .juego = 110, .dither = 0},
 };
 static uint32_t lazo_ultimo = 0;	///< Instante [ms] del ultimo ciclo de los lazos.
+static uint16_t lazo_suave = 150;	///< Constante de tiempo de cada etapa del suavizado en S [ms]; 0 = sin suavizar.
+static uint8_t lazo_recta = 0;		///< 1 desde que arranca un "ir" hasta el proximo "mover", "ir libre" o "lazo": usa p y km.
 static uint8_t lazo_log = 0;		///< 1 = cada ciclo de un lazo activo imprime una linea "L,..." para analizar.
 
 /* ============================================================================ RELOJ */
@@ -1390,7 +1393,22 @@ static int lazo_actualizar(void)
 				l->v = 0;
 			}
 		}
-		int32_t nueva = (int32_t)(l->ref_f + ((l->ref_f < 0) ? -0.5f : 0.5f));
+		/* 3b. Suavizado en S: dos filtros de primer orden en cascada sobre la salida de la
+		 *     rampa. La rampa sola cambia la aceleracion de golpe (de 0 a acel al arrancar y
+		 *     al frenar): el brazo pegaba un tiron y seguia por inercia. Filtrada, la
+		 *     aceleracion sube y baja de a poco y no hay sobrepaso (las dos etapas no
+		 *     oscilan). Llega unos 2 x lazo_suave mas tarde. Cerca del final se clava en el
+		 *     objetivo para no tardar en recorrer los ultimos decimos de grado. */
+		float al = (lazo_suave == 0) ? 1.0f : 20.0f / (lazo_suave + 20.0f);
+		l->f1 += al * (l->ref_f - l->f1);
+		l->f2 += al * (l->f1 - l->f2);
+		float d1 = l->f1 - l->objetivo;
+		float d2 = l->f2 - l->objetivo;
+		if (l->ref_f == l->objetivo && l->v == 0 && d1 < 20.0f && d1 > -20.0f && d2 < 20.0f && d2 > -20.0f) {
+			l->f1 = l->objetivo;
+			l->f2 = l->objetivo;
+		}
+		int32_t nueva = (int32_t)(l->f2 + ((l->f2 < 0) ? -0.5f : 0.5f));
 		int32_t avance = nueva - l->ref;
 		l->ref = nueva;
 
@@ -1435,8 +1453,15 @@ static int lazo_actualizar(void)
 		} else if (l->asentar > 0) {
 			l->asentar--;
 		}
+		/*     p y km solo para "ir" (recta): ahi hace falta seguir la referencia en marcha.
+		 *     En "mover", "ir libre" y "lazo" el eje va con el modelo, como "servo", y corrige
+		 *     al llegar con k. Con p y km en marcha, mientras el hombro absorbia el juego al
+		 *     cambiar de sentido (0,6 s quieto) el servo se adelantaba de mas y despues el brazo
+		 *     saltaba a 45-55 grados/s pidiendo 30 (picos de 240 grados/s2 en el hombro y 480
+		 *     en el codo). Sin ellos: 190 y 230-270, 34-41 grados/s, y llega igual o mejor. */
+		int en_recta = lazo_recta;
 		if ((!quieto || l->asentar > 0) && labs(error) > 30) {
-			l->integ += error * (quieto ? l->k : l->km) / 100;
+			l->integ += error * (quieto ? l->k : (en_recta ? l->km : 0)) / 100;
 			if (l->integ > LAZO_INTEG_MAX) {
 				l->integ = LAZO_INTEG_MAX;
 			} else if (l->integ < -LAZO_INTEG_MAX) {
@@ -1444,8 +1469,9 @@ static int lazo_actualizar(void)
 			}
 		}
 
-		/* 4c. Proporcional: el servo se adelanta p/10 grados por grado de error, +-3 grados. */
-		int32_t prop = error * l->p / 10;
+		/* 4c. Proporcional: el servo se adelanta p/10 grados por grado de error, +-3 grados.
+		 *     Solo despues de un "ir" (ver 4b). */
+		int32_t prop = en_recta ? error * l->p / 10 : 0;
 		if (prop > 300) {
 			prop = 300;
 		} else if (prop < -300) {
@@ -1539,6 +1565,8 @@ static const char *lazo_iniciar(int i, int32_t objetivo)
 		l->ref = medido;
 		l->servo = servos[i].decimas * 10;
 		l->ref_f = l->ref;
+		l->f1 = l->ref;
+		l->f2 = l->ref;
 		l->v = 0;
 		lazo_ultimo = ms;
 		l->activo = 1;
@@ -1748,6 +1776,8 @@ static int homing_actualizar(void)
 				if (lazos[i].objetivo > HOMING_SALIDA) {
 					lazos[i].objetivo = lazos[i].ref;
 					lazos[i].ref_f = lazos[i].ref;
+					lazos[i].f1 = lazos[i].ref;
+					lazos[i].f2 = lazos[i].ref;
 					lazos[i].v = 0;
 				}
 				homing[i] = 0;
@@ -1807,6 +1837,7 @@ static void cmd_help(void)
 	enviar("lazo <hombro|codo> p <0..30>      proporcional, decimas por grado de error\r\n");
 	enviar("lazo <hombro|codo> juego <0..50>  juego a compensar, decimas de grado\r\n");
 	enviar("lazo <hombro|codo> dither <0..20> vibracion contra el rozamiento, decimas\r\n");
+	enviar("lazo suave <0..500>               arranque y frenado en S, ms (0 = sin suavizar)\r\n");
 	enviar("lazo log on|off                   cada 20 ms: L,eje,ms,objetivo,ref,medido,servo,comp,integ\r\n");
 	enviar("mover <hombro> <codo>             los dos ejes a la vez (0..180), llegan juntos\r\n");
 	enviar("homing [hombro|codo]              busca el final, pone el cero y queda en 5 grados\r\n");
@@ -2214,6 +2245,18 @@ static void cmd_lazo(int argc, const char *const *argv)
 		return;
 	}
 
+	/* lazo suave <0..500>: suavizado en S de la referencia, para los dos ejes. */
+	if (argc == 3 && strcmp(argv[1], "suave") == 0) {
+		if (!leer_entero(argv[2], 0, 500, &valor)) {
+			enviar("ERROR: uso: lazo suave <0..500> (ms; 0 = sin suavizar)\r\n");
+			return;
+		}
+		lazo_suave = valor;
+		snprintf(resp, sizeof(resp), "lazo: suave=%d ms\r\n", lazo_suave);
+		enviar(resp);
+		return;
+	}
+
 	/* Buscar la articulacion. */
 	for (i = 0; i < 2 && strcmp(argv[1], pote_nombre[i]) != 0; i++) {
 	}
@@ -2270,6 +2313,7 @@ static void cmd_lazo(int argc, const char *const *argv)
 			return;
 		}
 		tray.activo = 0;	/* un eje solo corta el recorrido en linea recta */
+		lazo_recta = 0;
 		const char *error = lazo_iniciar(i, valor * 100);
 		if (error != NULL) {
 			snprintf(resp, sizeof(resp), "ERROR: %s\r\n", error);
@@ -2347,6 +2391,7 @@ static void mover_ejes(const int32_t ang[2], const char *quien)
 		}
 	}
 	tray.activo = 0;
+	lazo_recta = 0;
 	for (int i = 0; i < 2; i++) {
 		error = lazo_iniciar(i, ang[i]);
 		if (error != NULL) {
@@ -2401,6 +2446,7 @@ static void cmd_homing(int argc, const char *const *argv)
 
 	homing_hombro_despues = 0;
 	tray.activo = 0;
+	lazo_recta = 0;
 	if (argc == 2 && strcmp(argv[1], "off") == 0) {
 		for (int i = 0; i < 2; i++) {
 			if (homing[i]) {
@@ -2533,6 +2579,8 @@ static void cmd_ir(int argc, const char *const *argv)
 		for (int i = 0; i < 2; i++) {
 			lazos[i].objetivo = lazos[i].ref;
 			lazos[i].ref_f = lazos[i].ref;
+			lazos[i].f1 = lazos[i].ref;
+			lazos[i].f2 = lazos[i].ref;
 			lazos[i].v = 0;
 		}
 		enviar("ir off\r\n");
@@ -2607,6 +2655,8 @@ static void cmd_ir(int argc, const char *const *argv)
 		}
 		lazos[i].objetivo = lazos[i].ref;
 		lazos[i].ref_f = lazos[i].ref;
+		lazos[i].f1 = lazos[i].ref;
+		lazos[i].f2 = lazos[i].ref;
 		lazos[i].v = 0;
 	}
 
@@ -2660,6 +2710,7 @@ static void cmd_ir(int argc, const char *const *argv)
 	tray.a = tray_acel * 0.02f * 0.02f;
 	tray.lado = lado;
 	tray.activo = 1;
+	lazo_recta = 1;
 
 	char t3[12], t4[12];
 	texto_decimas(t1, (int32_t)(x0 * 10));
