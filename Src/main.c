@@ -2013,27 +2013,29 @@ static void cmd_servo(int argc, const char *const *argv)
 			enviar("ERROR: el angulo va de 0 a 180\r\n");
 			return;
 		}
+		/* Gripper: sin rampa, el pulso cambia al instante (pedido del usuario). */
+		if (idx == 2) {
+			srv_rampa[idx] = 0;
+			s->decimas = angulo * 10;
+			servo_aplicar(s);
+			snprintf(resp, sizeof(resp), "%s: %d (directo)\r\n", s->nombre, angulo);
+			enviar(resp);
+			return;
+		}
 		/* Punto de partida de la rampa: donde esta el servo. Si esta apagado, hombro y codo
-		 * se encienden donde esta el brazo segun su encoder (servo_encender); el gripper no
-		 * tiene encoder: no se sabe donde esta y va directo al angulo (unico salto). */
-		const char *aviso = "";
+		 * se encienden donde esta el brazo segun su encoder (servo_encender). */
 		if (!s->activo) {
-			if (idx < 2) {
-				uint16_t raw;
-				const char *iman;
-				if (!as5600_leer(pote_bus[idx], &raw, &iman)) {
-					enviar("ERROR: el encoder no responde: no se enciende para no saltar\r\n");
-					return;
-				}
-				const char *error = servo_encender(idx, pote_decimas(idx, raw) * 10);
-				if (error != NULL) {
-					snprintf(resp, sizeof(resp), "ERROR: %s\r\n", error);
-					enviar(resp);
-					return;
-				}
-			} else {
-				s->decimas = angulo * 10;
-				aviso = " (estaba apagado: va directo)";
+			uint16_t raw;
+			const char *iman;
+			if (!as5600_leer(pote_bus[idx], &raw, &iman)) {
+				enviar("ERROR: el encoder no responde: no se enciende para no saltar\r\n");
+				return;
+			}
+			const char *error = servo_encender(idx, pote_decimas(idx, raw) * 10);
+			if (error != NULL) {
+				snprintf(resp, sizeof(resp), "ERROR: %s\r\n", error);
+				enviar(resp);
+				return;
 			}
 		}
 		if (!srv_rampa[idx]) {
@@ -2047,8 +2049,8 @@ static void cmd_servo(int argc, const char *const *argv)
 		texto_decimas(t, (int32_t)(srv_pos[idx] + 0.5f));
 		float d = srv_obj[idx] - srv_pos[idx];
 		texto_decimas(tt, (int32_t)(10.0f * rampa_tiempo(((d < 0) ? -d : d) / 10.0f, servo_vel, servo_acel) + 0.5f));
-		snprintf(resp, sizeof(resp), "%s: %s -> %d a %d grados/s, llega en %s s%s\r\n", s->nombre, t, angulo,
-				 servo_vel, tt, aviso);
+		snprintf(resp, sizeof(resp), "%s: %s -> %d a %d grados/s, llega en %s s\r\n", s->nombre, t, angulo,
+				 servo_vel, tt);
 		enviar(resp);
 		return;
 	}
