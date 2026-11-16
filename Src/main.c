@@ -296,8 +296,12 @@ static servo_t servos[3] = {
  *   de ~5 grados.
  * (Anteriores: 15/11 hombro 0,9528 / -0,98, codo 0,8901 / 6,72; 10/11 hombro 0,9701 / 7,93,
  * codo 0,9096 / 6,85.)
- * Maximos: 180 en los dos (pedido del usuario el 15/11, para probar a mano). Sin finales de
- * carrera nada corta si el brazo pega contra un tope: lo cuida el operador.
+ * El 16/11 a la noche, con la tabla de 0 a 160 de servo: hombro servo = 0,9158 x angulo
+ * - 3,35; codo servo = 0,9094 x angulo + 4,11.
+ * Maximos: 180 en los dos (el encoder lee de -90 a 270, ver pote_decimas). La tabla llega
+ * a servo 160 (hombro 178, codo 172 grados); mas arriba sigue con la pendiente del ultimo
+ * tramo. Sin finales de carrera nada corta si el brazo pega contra un tope: lo cuida el
+ * operador.
  * Juego: el del barrido incluye el atraso del brazo moviendose a 10 grados/s y al llegar lo
  * sobrecompensa. Ver README (ajuste de juego, p y k).
  * Dither apagado (1 grado casi no cambio nada).
@@ -321,14 +325,13 @@ static servo_t servos[3] = {
  * (Ajuste anterior, 11/11, con "ir" a 30 mm/s: hombro p 5, codo p 15, k 10 en los dos.)
  */
 static lazo_t lazos[2] = {
-	{.activo = 0, .b = 3, .g = 9020, .max = 18000, .vel = 30, .acel = 60, .escala = 1, .k = 5, .km = 1, .p = 3,
+	{.activo = 0, .b = -335, .g = 9158, .max = 18000, .vel = 30, .acel = 60, .escala = 1, .k = 5, .km = 1, .p = 3,
 	 .juego = 180, .dither = 0},
-	{.activo = 0, .b = 730, .g = 8950, .max = 18000, .vel = 30, .acel = 100, .escala = 1, .k = 10, .km = 1, .p = 15,
+	{.activo = 0, .b = 411, .g = 9094, .max = 18000, .vel = 30, .acel = 100, .escala = 1, .k = 10, .km = 1, .p = 15,
 	 .juego = 110, .dither = 0},
 };
 static uint32_t lazo_ultimo = 0;	///< Instante [ms] del ultimo ciclo de los lazos.
 static uint16_t lazo_suave = 150;	///< Constante de tiempo de cada etapa del suavizado en S [ms]; 0 = sin suavizar.
-static uint8_t lazo_recta = 0;		///< 1 desde que arranca un "ir" hasta el proximo "mover", "ir libre" o "lazo": usa p y km.
 static uint8_t lazo_log = 0;		///< 1 = cada ciclo de un lazo activo imprime una linea "L,..." para analizar.
 
 /* ============================================================================ RELOJ */
@@ -807,9 +810,10 @@ static int as5600_leer(I2C_TypeDef *bus, uint16_t *raw, const char **iman)
 /**
  * @brief Angulo de un encoder respecto de su cero, en decimas de grado.
  *
- * La diferencia con el cero se lleva a -2048..2047 cuentas (media vuelta para cada lado),
- * asi el resultado va de -180.0 a +180.0 grados. Se le aplica pote_signo para que sea
- * positivo al alejarse del final de carrera.
+ * La diferencia con el cero se lleva a una vuelta, de -90.0 a +270.0 grados (ya con
+ * pote_signo, positivo al alejarse del final de carrera). Los ejes van de 0 a 180: asi la
+ * vuelta del encoder cae del lado del final, lejos del recorrido. (Con -180..180, cerca de
+ * 180 el lazo podia leer -180 y el servo saltar.)
  * @param i encoder: 0 = hombro, 1 = codo.
  * @param raw lectura cruda del sensor (0..4095).
  * @return angulo relativo en decimas de grado.
@@ -822,7 +826,11 @@ static int32_t pote_decimas(int i, uint16_t raw)
 	} else if (cuentas < -2048) {
 		cuentas += 4096;
 	}
-	return pote_signo[i] * cuentas * 3600 / 4096;
+	int32_t d = pote_signo[i] * cuentas * 3600 / 4096;
+	if (d < -900) {
+		d += 3600;
+	}
+	return d;
 }
 
 /* ============================================================== FINALES DE CARRERA */
@@ -1001,16 +1009,21 @@ static void texto_decimas(char *txt, int32_t d)
 }
 
 /**
- * @brief Angulo de la articulacion [centesimas] con el servo en 0, 10, 20 ... 120 grados,
+ * @brief Angulo de la articulacion [centesimas] con el servo en 0, 10, 20 ... 160 grados,
  *        a mitad de camino entre subiendo y bajando (el juego lo agrega comp).
  *
- * Medido el 16/11/2026 con dos barridos por eje. La recta b + g x angulo dejaba 2 grados
- * rms de error (la punta se iba ~10 mm de la recta): el servo no es lineal. En 0 y 120
- * solo hay un sentido medido; se les sumo o resto la mitad del juego promedio.
+ * Medido el 16/11/2026 a la noche, un barrido de ida y vuelta por eje de 0 a 160 grados de
+ * servo (antes llegaba a 120 y arriba se extrapolaba: ahi el brazo se iba). La recta
+ * b + g x angulo deja 2 a 3 grados rms: el servo no es lineal.
+ * Juego (bajando - subiendo): hombro de 2,5 a 6 grados hasta servo 110 y unos 10 de 120 a
+ * 150; codo de 2,5 a 4. En 0 y 160 hay un solo sentido medido: se les sumo o resto la
+ * mitad del juego de al lado.
  */
-static const int16_t lazo_tabla[2][13] = {
-	{-100, 980, 2160, 3290, 4440, 5690, 6820, 7940, 8915, 10040, 11070, 12080, 13020},	/* hombro */
-	{-1060, 75, 1210, 2485, 3810, 5070, 6225, 7160, 8060, 9095, 10270, 11420, 12455},	/* codo */
+static const int16_t lazo_tabla[2][17] = {
+	{300, 1295, 2435, 3605, 4710, 5895, 7020, 8090, 9100, 10120, 11155, 12330, 13350, 14620, 15660, 16710,
+	 17800},	/* hombro */
+	{-400, 440, 1615, 2895, 4230, 5420, 6440, 7360, 8260, 9330, 10565, 11635, 12745, 13805, 14895, 15935,
+	 17160},	/* codo */
 };
 
 /**
@@ -1026,7 +1039,7 @@ static int32_t lazo_modelo(const lazo_t *l, int32_t q)
 {
 	const int16_t *t = lazo_tabla[l - lazos];
 	int k = 0;
-	while (k < 11 && q >= t[k + 1]) {
+	while (k < 15 && q >= t[k + 1]) {
 		k++;
 	}
 	return k * 1000 + (q - t[k]) * 1000 / (t[k + 1] - t[k]);
@@ -1209,6 +1222,13 @@ static int cin_inversa(float x, float y, int lado, int32_t *q1, int32_t *q2)
 	float s = lado * raiz(1.0f - c * c);
 	float t2 = arco_tg2(s, c);
 	float t1 = arco_tg2(y, x) - arco_tg2(L2_MM * s, L1_MM + L2_MM * c);
+	/* La resta puede salir de -180..180 (por ejemplo -197,9 grados para (-265, -124)):
+	 * es el mismo angulo que +162,1 y el hombro llega (172 grados del lazo). */
+	if (t1 > PI_F) {
+		t1 -= 2.0f * PI_F;
+	} else if (t1 < -PI_F) {
+		t1 += 2.0f * PI_F;
+	}
 	*q1 = cin_lazo(0, t1);
 	*q2 = cin_lazo(1, t2);
 	for (int i = 0; i < 2; i++) {
@@ -1453,15 +1473,8 @@ static int lazo_actualizar(void)
 		} else if (l->asentar > 0) {
 			l->asentar--;
 		}
-		/*     p y km solo para "ir" (recta): ahi hace falta seguir la referencia en marcha.
-		 *     En "mover", "ir libre" y "lazo" el eje va con el modelo, como "servo", y corrige
-		 *     al llegar con k. Con p y km en marcha, mientras el hombro absorbia el juego al
-		 *     cambiar de sentido (0,6 s quieto) el servo se adelantaba de mas y despues el brazo
-		 *     saltaba a 45-55 grados/s pidiendo 30 (picos de 240 grados/s2 en el hombro y 480
-		 *     en el codo). Sin ellos: 190 y 230-270, 34-41 grados/s, y llega igual o mejor. */
-		int en_recta = lazo_recta;
 		if ((!quieto || l->asentar > 0) && labs(error) > 30) {
-			l->integ += error * (quieto ? l->k : (en_recta ? l->km : 0)) / 100;
+			l->integ += error * (quieto ? l->k : l->km) / 100;
 			if (l->integ > LAZO_INTEG_MAX) {
 				l->integ = LAZO_INTEG_MAX;
 			} else if (l->integ < -LAZO_INTEG_MAX) {
@@ -1469,9 +1482,8 @@ static int lazo_actualizar(void)
 			}
 		}
 
-		/* 4c. Proporcional: el servo se adelanta p/10 grados por grado de error, +-3 grados.
-		 *     Solo despues de un "ir" (ver 4b). */
-		int32_t prop = en_recta ? error * l->p / 10 : 0;
+		/* 4c. Proporcional: el servo se adelanta p/10 grados por grado de error, +-3 grados. */
+		int32_t prop = error * l->p / 10;
 		if (prop > 300) {
 			prop = 300;
 		} else if (prop < -300) {
@@ -2313,7 +2325,6 @@ static void cmd_lazo(int argc, const char *const *argv)
 			return;
 		}
 		tray.activo = 0;	/* un eje solo corta el recorrido en linea recta */
-		lazo_recta = 0;
 		const char *error = lazo_iniciar(i, valor * 100);
 		if (error != NULL) {
 			snprintf(resp, sizeof(resp), "ERROR: %s\r\n", error);
@@ -2391,7 +2402,6 @@ static void mover_ejes(const int32_t ang[2], const char *quien)
 		}
 	}
 	tray.activo = 0;
-	lazo_recta = 0;
 	for (int i = 0; i < 2; i++) {
 		error = lazo_iniciar(i, ang[i]);
 		if (error != NULL) {
@@ -2446,7 +2456,6 @@ static void cmd_homing(int argc, const char *const *argv)
 
 	homing_hombro_despues = 0;
 	tray.activo = 0;
-	lazo_recta = 0;
 	if (argc == 2 && strcmp(argv[1], "off") == 0) {
 		for (int i = 0; i < 2; i++) {
 			if (homing[i]) {
@@ -2710,7 +2719,6 @@ static void cmd_ir(int argc, const char *const *argv)
 	tray.a = tray_acel * 0.02f * 0.02f;
 	tray.lado = lado;
 	tray.activo = 1;
-	lazo_recta = 1;
 
 	char t3[12], t4[12];
 	texto_decimas(t1, (int32_t)(x0 * 10));
