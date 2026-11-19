@@ -1911,13 +1911,13 @@ static void cmd_help(void)
 	enviar("mot                               posicion de los motores del extremo y finales\r\n");
 	enviar("mot igual|opuesto [+|-] [ms]      al 100 % (2 s): igual + baja, opuesto + gira horario\r\n");
 	enviar("mot homing                        finales axial y de giro; termina recto (0) y 5 mm abajo\r\n");
-	enviar("mot sube|baja <mm>                desplaza la barra (0.1..50 mm, de a 0.12); bajar pide homing\r\n");
+	enviar("mot sube|baja <mm>                desplaza la barra (0.1..100 mm, de a 0.12), sin limites\r\n");
 	enviar("mot paso sube|baja|horario|antihorario [n]  n ranuras (1), los dos motores juntos\r\n");
 	enviar("mot vel <1..70>                   velocidad de mot paso [flancos/s] (30)\r\n");
 	enviar("mot ajuste <pwm0> <kv> <kp>       control de mot paso (300 7 120)\r\n");
 	enviar("mot log on|off                    M,ms,ref,A,B,potA,potB cada 10 ms durante mot paso\r\n");
 	enviar("mot live                          flancos y pin de cada KY cada 100 ms, cualquier tecla corta\r\n");
-	enviar("mot giro <-90..90>                gripper a ese angulo [grados, + horario, de a 6]\r\n");
+	enviar("mot giro <-720..720>              gripper a ese angulo [grados, + horario, de a 6]\r\n");
 	enviar("mot cero                          posicion de los dos motores en 0 (gripper en su 0)\r\n");
 	enviar("mot off                           suelta los dos motores\r\n");
 	enviar("tof                               distancia de los dos TOF200C [mm] (reinicia los caidos)\r\n");
@@ -2860,8 +2860,6 @@ enum {
 static uint8_t mot_homing;		///< Fase de "mot homing" (HOM_*).
 static int32_t hom_giro_antes;	///< Giro al empezar el homing [flancos de giro].
 static int mov_arrancar(int desp, int giro, int32_t d);
-static const int32_t mot_giro_max = 90 / MOT_GRADOS_FLANCO;	///< Giro maximo a cada lado del 0 [flancos
-											///< de (A - B) / 2]: +-90 grados, mas se enreda el cable.
 static volatile uint8_t mot_activo;			///< 1 mientras corre "mot igual/opuesto".
 static uint32_t mot_inicio;					///< Instante en que arranco [ms].
 static uint32_t mot_tiempo = MOT_TIEMPO;	///< Cuanto dura la corrida actual [ms].
@@ -3122,7 +3120,7 @@ static void mov_controlar(void)
  *   cerrados a GND con pull-up: 1 = pulsado (o cable cortado). Un cambio cuenta si dura 3 ms.
  *   Si el movimiento va hacia un final pulsado, frena los dos motores.
  * - Motor con potencia y sin flancos durante MOT_SIN_PULSOS ms: frena los dos.
- * - Giro del gripper fuera de +-mot_giro_max: frena los dos, salvo que vuelva hacia el 0.
+ * - (Sin limite de giro del gripper: se saco a pedido del usuario.)
  * El motivo queda en ext_parada.
  */
 static void ext_vigilar(void)
@@ -3159,18 +3157,17 @@ static void ext_vigilar(void)
 		if ((uint32_t)(mot_flanco_ms[i] - desde) < 0x80000000UL) {
 			desde = mot_flanco_ms[i];	/* el mas reciente de los dos */
 		}
-		if (mot_sentido[i] != 0 && (uint32_t)(ms - desde) >= MOT_SIN_PULSOS) {
+		/* En la correccion final (la referencia ya llego) no se corta: con el PWM bajo de
+		 * corregir 1 o 2 flancos el N20 puede no arrancar y el gripper ya esta en su lugar
+		 * (19/11/2026: "motor B sin pulsos" al enderezar en el homing). El movimiento
+		 * termina solo al segundo de llegar (mov.fin = 2). */
+		if (mot_sentido[i] != 0 && !(mov.activo && mov.r == mov.total)
+			&& (uint32_t)(ms - desde) >= MOT_SIN_PULSOS) {
 			mot_cortar(1);
 			ext_parada = 3 + i;
 		}
 	}
-	int32_t giro = (mot_pos[0] - mot_pos[1]) / 2;
-	if ((mot_activo || mov.activo) && mot_homing != HOM_GIRA
-		&& ((giro > mot_giro_max + 1 && mov_giro >= 0) || (giro < -mot_giro_max - 1 && mov_giro <= 0))) {
-		/* +1 flanco (6 grados) de margen para la inercia al frenar en el limite. */
-		mot_cortar(1);
-		ext_parada = 5;
-	}
+	/* Sin parada por el limite de giro de +-90 grados (sacada a pedido del usuario). */
 	if (mov.activo && (ms % MOT_PERIODO) == 0) {
 		mov_controlar();
 	}
@@ -3269,7 +3266,7 @@ static int homing_seguir(uint8_t p, uint8_t f)
 	}
 	int32_t giro = (mot_pos[0] - mot_pos[1]) / 2;
 	int ok = 1;
-	if (mot_homing == HOM_BAJA && f == 1) {
+	if (mot_homing == HOM_BAJA && (f == 1 || f == 2)) {
 		mot_homing = HOM_SUBE;
 		ok = mov_arrancar(-1, 0, MOT_RECORRIDO + 60);
 		enviar("\r\nmot homing: subiendo hasta el final axial");
@@ -3277,19 +3274,26 @@ static int homing_seguir(uint8_t p, uint8_t f)
 		mot_homing = HOM_BAJA_GIRO;
 		ok = mov_arrancar(1, 0, MOT_HOMING_BAJA_GIRO);
 		enviar("\r\nmot homing: arriba; bajando 2 mm para buscar el final de giro");
-	} else if (mot_homing == HOM_BAJA_GIRO && f == 1) {
+	} else if (mot_homing == HOM_BAJA_GIRO && (f == 1 || f == 2)) {
 		mot_homing = HOM_GIRA;
 		ok = mov_arrancar(0, -1, MOT_HOMING_GIRO);
 		enviar("\r\nmot homing: girando antihorario hasta el final de giro");
-	} else if (mot_homing == HOM_GIRA && (p == 2 || p == 3 || p == 4)) {
-		/* p 3 o 4: un motor trabado (sin pulsos). La garra frena siempre en el mismo tope
-		 * (~174 grados) antes de pulsar el final de giro: se toma como la referencia. */
+	} else if (mot_homing == HOM_GIRA && (p == 2 || p == 3 || p == 4 || f == 3)) {
+		/* p 3 o 4: un motor trabado (sin pulsos); f 3: un motor se aparto de la referencia.
+		 * Girando contra el tope un motor pierde pulsos y es normal: la garra frena siempre
+		 * en el mismo tope (~174 grados) antes de pulsar el final de giro y se toma como la
+		 * referencia. */
 		int32_t k = 0;
 #if MOT_GIRO_FIN_MEDIDO
 		k = MOT_GIRO_FIN - giro;
+		/* Arranca desde aca: los dos contadores se reescriben como si nunca hubieran perdido
+		 * pulsos. La altura es la de antes de girar (2 mm bajo el final axial, girar no la
+		 * cambia) y el giro el del tope. Asi el enderezado no arranca con un motor
+		 * desfasado del otro, que disparaba "sin pulsos" o "se aparto". */
+		int32_t avance = mot_tope + MOT_HOMING_BAJA_GIRO;
 		__disable_irq();
-		mot_pos[0] += k;	/* giro = (A - B) / 2 sube k; el avance (A + B) / 2 no cambia */
-		mot_pos[1] -= k;
+		mot_pos[0] = avance + MOT_GIRO_FIN;		/* A = avance + giro, B = avance - giro */
+		mot_pos[1] = avance - MOT_GIRO_FIN;
 		__enable_irq();
 #endif
 		snprintf(resp, sizeof(resp), "\r\nmot homing: final de giro a %+ld grados del cero anterior y %+ld del angulo"
@@ -3303,11 +3307,20 @@ static int homing_seguir(uint8_t p, uint8_t f)
 			mot_homing = HOM_BAJA_FIN;	/* ya esta en 0 (no deberia pasar: el final esta a -144) */
 			ok = mov_arrancar(1, 0, MOT_HOMING_BAJA - MOT_HOMING_BAJA_GIRO);
 		}
-	} else if (mot_homing == HOM_RECTO && f == 1) {
+	} else if (mot_homing == HOM_RECTO && (f == 1 || f == 2)) {
+		/* Enderezado: el gripper queda recto aunque la cuenta diga un par de flancos menos
+		 * (19/11/2026: "giro -12" con el gripper recto en la realidad; un motor no completa
+		 * la correccion final y el juego de los engranajes). Se toma el giro como 0 aca,
+		 * sin tocar la altura. */
+		int32_t g0 = (mot_pos[0] - mot_pos[1]) / 2;
+		__disable_irq();
+		mot_pos[0] -= g0;
+		mot_pos[1] += g0;
+		__enable_irq();
 		mot_homing = HOM_BAJA_FIN;
 		ok = mov_arrancar(1, 0, MOT_HOMING_BAJA - MOT_HOMING_BAJA_GIRO);
 		enviar("\r\nmot homing: bajando 3 mm mas (5 mm bajo el final axial)");
-	} else if (mot_homing == HOM_BAJA_FIN && f == 1) {
+	} else if (mot_homing == HOM_BAJA_FIN && (f == 1 || f == 2)) {
 		mot_homing = HOM_NO;
 		char t1[40];
 		texto_altura(t1, sizeof(t1));
@@ -3407,21 +3420,13 @@ static int mot_permitido(int desp, int giro, int32_t giro_final, int32_t bajada_
 		enviar("ERROR: final axial pulsado: no puede subir mas\r\n");
 		return 0;
 	}
-	if (desp > 0 && !mot_tope_ok) {
-		enviar("ERROR: no se sabe donde esta la barra: primero mot homing\r\n");
-		return 0;
-	}
-	if (desp > 0 && bajada_final > MOT_BAJADA_MAX) {
-		enviar("ERROR: pasaria del fondo del recorrido\r\n");
-		return 0;
-	}
+	/* 19/11/2026: a pedido del usuario no hay limites de software: ni el fondo del
+	 * recorrido, ni pedir homing para bajar, ni el +-90 del giro. Solo cortan los finales
+	 * y la falta de pulsos de un KY (motor trabado o sensor sin senal). */
+	(void)giro_final;
+	(void)bajada_final;
 	if (giro < 0 && ext_fin[1]) {
 		enviar("ERROR: final de giro pulsado: no puede girar mas en sentido antihorario\r\n");
-		return 0;
-	}
-	if (mot_homing != HOM_GIRA
-		&& ((giro > 0 && giro_final > mot_giro_max) || (giro < 0 && giro_final < -mot_giro_max))) {
-		enviar("ERROR: el gripper pasaria del limite de giro (+-90 grados)\r\n");
 		return 0;
 	}
 	return 1;
@@ -3553,8 +3558,8 @@ static void cmd_mot(int argc, const char *const *argv)
 	}
 	if (strcmp(argv[1], "giro") == 0) {
 		/* Angulo absoluto del gripper, redondeado a MOT_GRADOS_FLANCO. */
-		if (argc != 3 || !leer_entero(argv[2], -90, 90, &v)) {
-			enviar("ERROR: uso: mot giro <-90..90 grados> (+ horario)\r\n");
+		if (argc != 3 || !leer_entero(argv[2], -720, 720, &v)) {
+			enviar("ERROR: uso: mot giro <-720..720 grados> (+ horario)\r\n");
 			return;
 		}
 		int32_t obj = (v >= 0) ? (v + MOT_GRADOS_FLANCO / 2) / MOT_GRADOS_FLANCO
@@ -3609,8 +3614,8 @@ static void cmd_mot(int argc, const char *const *argv)
 	}
 	if (strcmp(argv[1], "sube") == 0 || strcmp(argv[1], "baja") == 0) {
 		int32_t d;
-		if (argc != 3 || !leer_decimas(argv[2], 500, &d)) {
-			enviar("ERROR: uso: mot sube|baja <0.1..50 mm>\r\n");
+		if (argc != 3 || !leer_decimas(argv[2], 1000, &d)) {
+			enviar("ERROR: uso: mot sube|baja <0.1..100 mm>\r\n");
 			return;
 		}
 		/* mm -> flancos de cada motor, redondeado: 60 flancos = MOT_DECIMAS_MM_VUELTA. */
