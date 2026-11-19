@@ -254,6 +254,9 @@ static volatile uint8_t homing[2] = {0, 0};
 static uint16_t homing_cuenta[2] = {0, 0};	///< Ciclos de 20 ms en el estado actual (para los plazos).
 #define HOMING_ABRE 30		///< Cuanto sigue subiendo el servo despues de soltar el final [decimas de grado].
 #define HOMING_ABRE_MAX 300	///< Cuanto puede subir el servo sin que se suelte el final [decimas de grado].
+#define HOMING_PASO_RAPIDO 4	///< Paso de la busqueda rapida [decimas de grado cada 20 ms]: 20 grados/s.
+/** 1 = busqueda rapida: al tocar el final no pone el cero, se abre y lo busca a 5 grados/s. */
+static uint8_t homing_rapido[2] = {0, 0};
 static uint8_t homing_cero[2] = {0, 0};		///< 1 cuando el homing ya acepto el cero nuevo.
 static uint8_t homing_hombro_despues = 0;	///< 1 = "homing" de los dos: el hombro arranca cuando el codo termina (bien o con error).
 static uint32_t homing_ultimo = 0;		///< Instante [ms] del ultimo ciclo del homing.
@@ -942,7 +945,7 @@ static int finales_revisar(void)
 		}
 
 		/* Se pulso. Fuera del homing buscando el final, solo se avisa. */
-		if (homing[i] != 1 && homing[i] != 2) {
+		if ((homing[i] != 1 && homing[i] != 2) || homing_rapido[i]) {
 			snprintf(resp, sizeof(resp), "\r\nfin %s: pulsado", pote_nombre[i]);
 		} else if (as5600_leer(pote_bus[i], &raw, &iman)) {
 			int32_t d = pote_decimas(i, raw);	/* respecto del cero guardado */
@@ -1677,6 +1680,7 @@ static const char *homing_iniciar(int i)
 	/* Con el final ya pulsado, primero se abre hasta soltarlo y despues lo vuelve a buscar:
 	 * el cero sale siempre de una pulsacion llegando desde el mismo lado. */
 	homing[i] = fin_pulsado[i] ? 4 : 1;
+	homing_rapido[i] = !fin_pulsado[i];	/* libre: primero lo busca rapido */
 	return NULL;
 }
 
@@ -1695,7 +1699,8 @@ static int homing_arrancar(int i, char *resp, int tam)
 		return 0;
 	}
 	if (homing[i] == 1) {
-		snprintf(resp, tam, "homing %s: buscando el final a 5 grados/s", pote_nombre[i]);
+		snprintf(resp, tam, "homing %s: buscando el final rapido (%d grados/s)", pote_nombre[i],
+				 HOMING_PASO_RAPIDO * 5);
 	} else {
 		snprintf(resp, tam, "homing %s: final pulsado; abriendo hasta soltarlo y vuelve a buscarlo", pote_nombre[i]);
 	}
@@ -1754,7 +1759,7 @@ static int homing_actualizar(void)
 				if (homing_cuenta[i] >= HOMING_ABRE_MAX + HOMING_ABRE) {
 					homing[i] = 1;
 					homing_cuenta[i] = 0;
-					snprintf(resp, sizeof(resp), "\r\nhoming %s: final suelto; buscandolo a 5 grados/s",
+					snprintf(resp, sizeof(resp), "\r\nhoming %s: final suelto; buscandolo despacio a 5 grados/s",
 							 pote_nombre[i]);
 					break;
 				}
@@ -1777,14 +1782,24 @@ static int homing_actualizar(void)
 		case 1:
 			/* fin_pulsado tambien: si el antirrebote ya lo confirmo, fin_alto volvio a 0. */
 			if (fin_alto[i] >= 2 || fin_pulsado[i]) {
-				homing[i] = 2;
-				homing_cuenta[i] = 0;
+				if (homing_rapido[i]) {
+					/* Tocado en la busqueda rapida: no da el cero. Se abre y lo busca despacio. */
+					homing_rapido[i] = 0;
+					homing[i] = 4;
+					homing_cuenta[i] = 0;
+					snprintf(resp, sizeof(resp), "\r\nhoming %s: tocado rapido; abriendo para buscarlo despacio",
+							 pote_nombre[i]);
+				} else {
+					homing[i] = 2;
+					homing_cuenta[i] = 0;
+				}
 			} else if (servos[i].decimas == 0) {
 				homing[i] = 0;
 				snprintf(resp, sizeof(resp), "\r\nhoming %s: ERROR: el servo llego a 0 sin tocar el final",
 						 pote_nombre[i]);
 			} else {
-				servos[i].decimas--;
+				int paso = homing_rapido[i] ? HOMING_PASO_RAPIDO : 1;
+				servos[i].decimas = (servos[i].decimas > paso) ? servos[i].decimas - paso : 0;
 				servo_aplicar(&servos[i]);
 			}
 			break;
