@@ -186,9 +186,9 @@ static const char *const pote_nombre[2] = {"hombro", "codo"};	///< Nombre en los
  * al alejarse del final pasa por 4095 -> 0, y pote_decimas() lo resuelve. Si se desarma un
  * eje, hacer homing y copiar aca lo que avisa "fin <nombre>: cero en raw=...".
  */
-/* 16/11/2026: cero puesto por el usuario con "pote cero", servos en 0 grados y el codo
- * invertido (antes: 2777 y 2573 el 15/11; 3868 y 2148 en los finales de carrera). */
-static uint16_t pote_cero[2] = {550, 3940};
+/* 19/11/2026: ceros en los switches nuevos (PCF8574), con "pote cero" y el brazo apoyado
+ * en cada final. Antes: 550 y 3940 (servos en 0, 16/11); 2777 y 2573 el 15/11. */
+static uint16_t pote_cero[2] = {670, 4064};
 static uint8_t pote_con_cero[2] = {1, 1};	///< 1 si el cero vale (0 solo mientras el homing lo busca).
 
 /**
@@ -228,10 +228,11 @@ static volatile uint8_t parada = 0;	///< Parada de emergencia sin avisar: 0 = no
  *
  * - Hombro: eslabon horizontal (t1 = 0). El final de carrera toca un poco mas abajo.
  * - Codo: eslabon del codo a 90 grados del eslabon del hombro (t2 = 90).
- * Medidas el 16/11/2026 con el brazo puesto a mano por el usuario, con los ceros nuevos:
- * hombro a 10,1 grados del lazo y codo a 9,1 (antes, 10/11: 3926 y 1951).
+ * Medidas el 19/11/2026 con el brazo puesto a mano por el usuario, con los ceros en los
+ * switches nuevos (reubicados): hombro a 2,1 grados del lazo y codo a 19,4 (antes, 16/11:
+ * 665 y 3836; 10/11: 3926 y 1951).
  */
-static const uint16_t cin_raw[2] = {665, 3836};
+static const uint16_t cin_raw[2] = {694, 3843};
 #define HOMING_TOLERANCIA 100	///< Distancia maxima [decimas de grado] entre el cero nuevo y el guardado.
 /** Tope de la correccion lenta (integ) [centesimas de grado]. Era 300: con el hombro
  *  levantando el brazo a ~28 grados el servo cede y hacen falta ~6 grados por encima del
@@ -244,14 +245,17 @@ static const uint16_t cin_raw[2] = {665, 3836};
 /**
  * @brief Estado del homing de cada eje: 0 sin homing, 1 buscando el final (el servo baja a
  *        5 grados/s), 2 tocado (espera el cero), 3 saliendo con el lazo hasta 5 grados (o
- *        mas, hasta que se suelte el final).
+ *        mas, hasta que se suelte el final), 4 abriendose (arranco con el final pulsado: el
+ *        servo sube hasta soltarlo y HOMING_ABRE mas, y despues busca como en 1).
  *
  * Mientras no es 0, el SysTick no hace parada de emergencia con el final de ese eje.
  */
 static volatile uint8_t homing[2] = {0, 0};
-static uint8_t homing_cuenta[2] = {0, 0};	///< Ciclos de 20 ms en el estado actual (para los plazos).
+static uint16_t homing_cuenta[2] = {0, 0};	///< Ciclos de 20 ms en el estado actual (para los plazos).
+#define HOMING_ABRE 30		///< Cuanto sigue subiendo el servo despues de soltar el final [decimas de grado].
+#define HOMING_ABRE_MAX 300	///< Cuanto puede subir el servo sin que se suelte el final [decimas de grado].
 static uint8_t homing_cero[2] = {0, 0};		///< 1 cuando el homing ya acepto el cero nuevo.
-static uint8_t homing_hombro_despues = 0;	///< 1 = "homing" de los dos: el hombro arranca cuando el codo termina bien.
+static uint8_t homing_hombro_despues = 0;	///< 1 = "homing" de los dos: el hombro arranca cuando el codo termina (bien o con error).
 static uint32_t homing_ultimo = 0;		///< Instante [ms] del ultimo ciclo del homing.
 
 static microrl_t rl;	///< Estado de la consola: linea que se esta escribiendo e historial.
@@ -270,7 +274,8 @@ static microrl_t rl;	///< Estado de la consola: linea que se esta escribiendo e 
  * - Hombro desde 350 us: con los motores reacomodados, con 400 us el final quedaba en servo
  *   0,1 bajando (sin margen). Con 350 queda en 4,2.
  * - Codo hasta 2650 us (invertido: 0 grados = us_max): con 2560 el final quedaba en servo
- *   -3,0, fuera de alcance. Con 2650 queda en 4,7.
+ *   -3,0, fuera de alcance. Con 2650 queda en 4,7. (19/11/2026: con 2700 el codo no bajaba
+ *   mas que con 2650, frenado por un tope: se dejo 2650.)
  * La relacion de cada lazo (b, g) se midio con 400-2500 y 500-2560 us y se paso a estos
  * pulsos (el cambio es lineal: mismo pulso, otro angulo). Si se cambian, hay que pasarla de
  * nuevo o medirla.
@@ -325,9 +330,9 @@ static servo_t servos[3] = {
  * (Ajuste anterior, 11/11, con "ir" a 30 mm/s: hombro p 5, codo p 15, k 10 en los dos.)
  */
 static lazo_t lazos[2] = {
-	{.activo = 0, .b = -335, .g = 9158, .max = 18000, .vel = 30, .acel = 60, .escala = 1, .k = 5, .km = 1, .p = 3,
+	{.activo = 0, .b = 396, .g = 9593, .max = 15000, .vel = 30, .acel = 60, .escala = 1, .k = 5, .km = 1, .p = 3,
 	 .juego = 180, .dither = 0},
-	{.activo = 0, .b = 411, .g = 9094, .max = 18000, .vel = 30, .acel = 100, .escala = 1, .k = 10, .km = 1, .p = 15,
+	{.activo = 0, .b = 380, .g = 9374, .max = 16500, .vel = 30, .acel = 100, .escala = 1, .k = 10, .km = 1, .p = 15,
 	 .juego = 110, .dither = 0},
 };
 static uint32_t lazo_ultimo = 0;	///< Instante [ms] del ultimo ciclo de los lazos.
@@ -1020,10 +1025,14 @@ static void texto_decimas(char *txt, int32_t d)
  * mitad del juego de al lado.
  */
 static const int16_t lazo_tabla[2][17] = {
-	{300, 1295, 2435, 3605, 4710, 5895, 7020, 8090, 9100, 10120, 11155, 12330, 13350, 14620, 15660, 16710,
-	 17800},	/* hombro */
-	{-400, 440, 1615, 2895, 4230, 5420, 6440, 7360, 8260, 9330, 10565, 11635, 12745, 13805, 14895, 15935,
-	 17160},	/* codo */
+	/* 19/11/2026, con los switches nuevos y servo vel/acel 30, de 20 a 160 de servo y vuelta.
+	 * 0 y 10 extrapolados (el final se toca cerca de servo 10). Hombro barrido con el codo en
+	 * 90: se traba en 152,8 (150 y 160 extrapolados); con el codo plegado (servo 20) choca en
+	 * ~128. Codo barrido con el hombro en 5. */
+	{-150, 850, 1855, 2720, 3830, 4780, 5880, 6910, 7800, 8815, 9850, 10915, 11945, 13020, 14220, 15420,
+	 16620},	/* hombro */
+	{-100, 750, 1690, 2580, 3830, 5040, 6310, 7340, 8185, 9060, 10100, 11180, 12385, 13515, 14595, 15605,
+	 16670},	/* codo */
 };
 
 /**
@@ -1664,15 +1673,10 @@ static const char *homing_iniciar(int i)
 	}
 	lazos[i].activo = 0;
 	homing_cuenta[i] = 0;
-	if (fin_pulsado[i]) {
-		pote_cero[i] = raw;
-		pote_con_cero[i] = 1;
-		homing[i] = 2;
-		homing_cero[i] = 1;
-	} else {
-		homing_cero[i] = 0;		/* lo pone el final al tocarlo (finales_revisar) */
-		homing[i] = 1;
-	}
+	homing_cero[i] = 0;		/* lo pone el final al tocarlo (finales_revisar) */
+	/* Con el final ya pulsado, primero se abre hasta soltarlo y despues lo vuelve a buscar:
+	 * el cero sale siempre de una pulsacion llegando desde el mismo lado. */
+	homing[i] = fin_pulsado[i] ? 4 : 1;
 	return NULL;
 }
 
@@ -1693,7 +1697,7 @@ static int homing_arrancar(int i, char *resp, int tam)
 	if (homing[i] == 1) {
 		snprintf(resp, tam, "homing %s: buscando el final a 5 grados/s", pote_nombre[i]);
 	} else {
-		snprintf(resp, tam, "homing %s: ya estaba en el final, cero puesto", pote_nombre[i]);
+		snprintf(resp, tam, "homing %s: final pulsado; abriendo hasta soltarlo y vuelve a buscarlo", pote_nombre[i]);
 	}
 	return 1;
 }
@@ -1726,14 +1730,50 @@ static int homing_actualizar(void)
 	}
 	homing_ultimo = ms;
 
-	/* El codo se corto sin terminar: el hombro ya no arranca. */
+	/* "homing" de los dos: termino el codo (bien o con error): arranca el hombro igual. Solo
+	 * "homing off" (que borra homing_hombro_despues) lo evita. */
 	if (homing_hombro_despues && homing[1] == 0) {
 		homing_hombro_despues = 0;
+		resp[0] = '\r';
+		resp[1] = '\n';
+		homing_arrancar(0, resp + 2, sizeof(resp) - 2);
+		enviar(resp);
+		aviso = 1;
 	}
 
 	for (int i = 0; i < 2; i++) {
 		resp[0] = '\0';
 		switch (homing[i]) {
+		case 4:
+			/* Abriendose: sube 0,1 grado por ciclo mientras el final siga pulsado; ya suelto,
+			 * HOMING_ABRE mas y pasa a buscarlo. homing_cuenta cuenta las decimas subidas. */
+			if (!fin_pulsado[i] && fin_alto[i] == 0) {
+				if (homing_cuenta[i] < HOMING_ABRE_MAX) {
+					homing_cuenta[i] = HOMING_ABRE_MAX;		/* desde aca cuenta lo de despues de soltar */
+				}
+				if (homing_cuenta[i] >= HOMING_ABRE_MAX + HOMING_ABRE) {
+					homing[i] = 1;
+					homing_cuenta[i] = 0;
+					snprintf(resp, sizeof(resp), "\r\nhoming %s: final suelto; buscandolo a 5 grados/s",
+							 pote_nombre[i]);
+					break;
+				}
+			} else if (homing_cuenta[i] >= HOMING_ABRE_MAX) {
+				homing[i] = 0;
+				snprintf(resp, sizeof(resp), "\r\nhoming %s: ERROR: el final no se solto subiendo %d grados",
+						 pote_nombre[i], HOMING_ABRE_MAX / 10);
+				break;
+			}
+			if (servos[i].decimas >= 1800) {
+				homing[i] = 0;
+				snprintf(resp, sizeof(resp), "\r\nhoming %s: ERROR: el servo llego a 180 abriendose", pote_nombre[i]);
+				break;
+			}
+			servos[i].decimas++;
+			servo_aplicar(&servos[i]);
+			homing_cuenta[i]++;
+			break;
+
 		case 1:
 			/* fin_pulsado tambien: si el antirrebote ya lo confirmo, fin_alto volvio a 0. */
 			if (fin_alto[i] >= 2 || fin_pulsado[i]) {
@@ -1795,14 +1835,8 @@ static int homing_actualizar(void)
 				homing[i] = 0;
 				char t[12];
 				texto_decimas(t, lazos[i].ref / 10);
-				int n = snprintf(resp, sizeof(resp), "\r\nhoming %s: listo, en %s grados con el lazo activo",
-								 pote_nombre[i], t);
-				if (i == 1 && homing_hombro_despues) {
-					homing_hombro_despues = 0;
-					resp[n++] = '\r';
-					resp[n++] = '\n';
-					homing_arrancar(0, resp + n, sizeof(resp) - n);
-				}
+				snprintf(resp, sizeof(resp), "\r\nhoming %s: listo, en %s grados con el lazo activo",
+						 pote_nombre[i], t);
 			}
 			break;
 
@@ -2762,8 +2796,10 @@ typedef struct {
 static const mot_hw_t mot_hw[2] = {
 	/* Pinout de la PCB central (GUIA_PROTOBOARD, 10/11/2026). En el cableado anterior los KY
 	 * estaban cruzados (PB5 miraba el motor A); con la PCB, ENC_A (PB4) es el del motor A.
-	 * Sin probar todavia: verificarlo con "mot live" girando a mano cada disco. */
-	{GPIOB, 1, 7, &TIM2->CCR1, 4},		/* A: IN1 PB1, IN2 PB7, ENA PA0 (TIM2_CH1), KY PB4 */
+	 * Sin probar todavia: verificarlo con "mot live" girando a mano cada disco.
+	 * El motor A estaba al reves con la PCB ("mot igual +" giraba antihorario en vez de
+	 * bajar): el sentido + pone en alto PB7 (IN2) en lugar de PB1 (IN1). */
+	{GPIOB, 7, 1, &TIM2->CCR1, 4},		/* A: + con IN2 PB7, - con IN1 PB1, ENA PA0 (TIM2_CH1), KY PB4 */
 	{GPIOA, 4, 5, &TIM2->CCR2, 5},		/* B: IN3 PA4, IN4 PA5, ENB PA1 (TIM2_CH2), KY PB5 */
 };
 
@@ -2789,16 +2825,23 @@ enum {
 	HOM_NO = 0,		///< Sin homing.
 	HOM_BAJA,		///< Arranco en el final axial: baja MOT_HOMING_BAJA para tocarlo de nuevo.
 	HOM_SUBE,		///< Sube hasta el final axial.
-	HOM_GIRA,		///< Arriba: gira antihorario hasta el final de giro, sin el limite de +-90 grados.
-	HOM_RECTO,		///< Arriba: gira hasta 0 grados (gripper recto).
-	HOM_BAJA_FIN,	///< Baja MOT_HOMING_BAJA para dejar libre el final axial.
+	HOM_BAJA_GIRO,	///< Baja MOT_HOMING_BAJA_GIRO desde el final axial para buscar el de giro.
+	HOM_GIRA,		///< Gira antihorario hasta el final de giro, sin el limite de +-90 grados.
+	HOM_RECTO,		///< Gira hasta 0 grados (gripper recto).
+	HOM_BAJA_FIN,	///< Baja lo que falta para quedar MOT_HOMING_BAJA bajo el final axial.
 };
 #define MOT_HOMING_BAJA 43	///< Cuanto baja antes de buscar el final axial si ya lo tocaba [flancos]: 5 mm.
+#define MOT_HOMING_BAJA_GIRO 17	///< Cuanto baja desde el final axial antes de buscar el de giro [flancos]:
+								///< 2 mm. Pegada arriba la garra se trababa a 180 grados sin pulsar el
+								///< final de giro; con 4 mm no lo alcanzaba (16/11/2026).
 #define MOT_HOMING_GIRO 60	///< Giro maximo buscando el final de giro [flancos de giro]: una vuelta,
 							///< solo por si el final no anda.
 #define MOT_GIRO_FIN_MEDIDO 1	///< 1 = MOT_GIRO_FIN ya se midio y el homing pone el cero de giro.
-#define MOT_GIRO_FIN (-24)	///< Giro en el final de giro respecto del 0 del gripper [flancos de giro]:
-							///< medido -144 grados con homing desde el 0.
+#define MOT_GIRO_FIN (-28)	///< Giro en el tope de giro respecto del 0 del gripper [flancos de giro]:
+							///< el 16/11/2026, desde la garra frontal, se trabo a -180, -180 y -174
+							///< grados (el ultimo ya bajando 2 mm). Con -29 la garra quedaba 3 grados
+							///< horario de frontal; con -28 queda 3 antihorario (la resolucion es 6).
+							///< Antes: -144 (final de giro).
 static uint8_t mot_homing;		///< Fase de "mot homing" (HOM_*).
 static int32_t hom_giro_antes;	///< Giro al empezar el homing [flancos de giro].
 static int mov_arrancar(int desp, int giro, int32_t d);
@@ -2990,6 +3033,10 @@ static void mov_controlar(void)
 	}
 	int final = (mov.r == mov.total);
 	int listo = final;
+	int llegaron[2];
+	for (int i = 0; i < 2; i++) {
+		llegaron[i] = (mov.dir[i] * (mot_pos[i] - mov.inicio[i]) * 1000 >= mov.total);
+	}
 
 	for (int i = 0; i < 2; i++) {
 		/* atraso en milesimas de flanco, positivo = el motor esta detras de la referencia */
@@ -3003,9 +3050,15 @@ static void mov_controlar(void)
 		 * con el otro motor suelto arrastra la barra. Adelantado = suelto; en el final,
 		 * llegado (o pasado) = frenado. */
 		int32_t u = 0;
-		int llego = (mov.dir[i] * (mot_pos[i] - mov.inicio[i]) * 1000 >= mov.total);
-		if (llego) {
-			mot_frenar(i);	/* en el objetivo: frenado ya, sin esperar a la referencia */
+		if (llegaron[i]) {
+			/* En el objetivo: se frena cuando llegaron los dos. Si el otro todavia anda,
+			 * queda suelto: frenado trababa la barra y el otro se quedaba sin pulsos a
+			 * pocos flancos del final (16/11/2026, homing cortado por "motor B sin pulsos"). */
+			if (llegaron[1 - i]) {
+				mot_frenar(i);
+			} else {
+				mot_poner(i, 0, 0);
+			}
 		} else if (!final) {
 			u = mot_pwm0 + mot_kv * mov.v / 1000 + mot_kp * atraso / 1000;
 			if (u < mot_pwm0 / 2) {
@@ -3182,9 +3235,9 @@ static int leer_decimas(const char *texto, int32_t max, int32_t *valor)
 /**
  * @brief Sigue "mot homing" con cada fin de movimiento o parada. La llama mot_actualizar.
  *
- * Fases: (si arranco en el final axial, baja 5 mm) -> sube hasta el final axial -> gira
- * antihorario hasta el final de giro, sin el limite de +-90 grados -> gira hasta 0 grados
- * (gripper recto) -> baja 5 mm para dejar libre el final axial. Si MOT_GIRO_FIN_MEDIDO,
+ * Fases: (si arranco en el final axial, baja 5 mm) -> sube hasta el final axial -> baja
+ * 2 mm -> gira antihorario hasta el final de giro, sin el limite de +-90 grados -> gira
+ * hasta 0 grados (gripper recto) -> baja 3 mm mas: queda 5 mm bajo el final axial. Si MOT_GIRO_FIN_MEDIDO,
  * en el final de giro corre la cuenta para que el giro valga MOT_GIRO_FIN ahi.
  * Cualquier otra cosa (error, parada distinta) corta el homing y se informa como siempre.
  * @param p motivo de parada leido por mot_actualizar (ext_parada), 0 = ninguno.
@@ -3206,10 +3259,16 @@ static int homing_seguir(uint8_t p, uint8_t f)
 		ok = mov_arrancar(-1, 0, MOT_RECORRIDO + 60);
 		enviar("\r\nmot homing: subiendo hasta el final axial");
 	} else if (mot_homing == HOM_SUBE && p == 1) {
+		mot_homing = HOM_BAJA_GIRO;
+		ok = mov_arrancar(1, 0, MOT_HOMING_BAJA_GIRO);
+		enviar("\r\nmot homing: arriba; bajando 2 mm para buscar el final de giro");
+	} else if (mot_homing == HOM_BAJA_GIRO && f == 1) {
 		mot_homing = HOM_GIRA;
 		ok = mov_arrancar(0, -1, MOT_HOMING_GIRO);
-		enviar("\r\nmot homing: arriba; girando antihorario hasta el final de giro");
-	} else if (mot_homing == HOM_GIRA && p == 2) {
+		enviar("\r\nmot homing: girando antihorario hasta el final de giro");
+	} else if (mot_homing == HOM_GIRA && (p == 2 || p == 3 || p == 4)) {
+		/* p 3 o 4: un motor trabado (sin pulsos). La garra frena siempre en el mismo tope
+		 * (~174 grados) antes de pulsar el final de giro: se toma como la referencia. */
 		int32_t k = 0;
 #if MOT_GIRO_FIN_MEDIDO
 		k = MOT_GIRO_FIN - giro;
@@ -3227,12 +3286,12 @@ static int homing_seguir(uint8_t p, uint8_t f)
 			ok = mov_arrancar(0, 1, delta);
 		} else {
 			mot_homing = HOM_BAJA_FIN;	/* ya esta en 0 (no deberia pasar: el final esta a -144) */
-			ok = mov_arrancar(1, 0, MOT_HOMING_BAJA);
+			ok = mov_arrancar(1, 0, MOT_HOMING_BAJA - MOT_HOMING_BAJA_GIRO);
 		}
 	} else if (mot_homing == HOM_RECTO && f == 1) {
 		mot_homing = HOM_BAJA_FIN;
-		ok = mov_arrancar(1, 0, MOT_HOMING_BAJA);
-		enviar("\r\nmot homing: bajando 5 mm del final axial");
+		ok = mov_arrancar(1, 0, MOT_HOMING_BAJA - MOT_HOMING_BAJA_GIRO);
+		enviar("\r\nmot homing: bajando 3 mm mas (5 mm bajo el final axial)");
 	} else if (mot_homing == HOM_BAJA_FIN && f == 1) {
 		mot_homing = HOM_NO;
 		char t1[40];
