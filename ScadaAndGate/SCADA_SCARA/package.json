@@ -1,0 +1,15 @@
+{
+  "name": "scada-scara",
+  "version": "0.1.0",
+  "description": "SCADA web (HTML/CSS/JS sobre Node.js) para el sistema de robots SCARA. Habla protocolo UNER por TCP con el gateway ESP32.",
+  "private": true,
+  "main": "server/server.js",
+  "scripts": {
+    "start": "node server/server.js",
+    "sim": "node server/simulator.js",
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -1,0 +1,73 @@
+/* Solo lo que Bootstrap no trae. El resto sale de sus clases. */
+
+.rango { width: 160px; }
+.valor { min-width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
+
+.progress-bar { transition: none; }
+
+/* El Panel ocupa toda la pantalla; el espacio que sobra se lo lleva la vista 2D. */
+#page-panel.active { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.panel-cuerpo { min-height: 0; }
+
+/* Vista 2D (ver vista2d.js). Cada robot define su color en --color. */
+.vista2d { flex: 1 1 0; min-width: 0; min-height: 280px; position: relative; }
+.vista2d svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.robot-1 { --color: var(--bs-primary); --color-rgb: var(--bs-primary-rgb); }
+.robot-2 { --color: var(--bs-warning); --color-rgb: var(--bs-warning-rgb); }
+
+.v-alcance { fill: rgba(var(--color-rgb), 0.07); stroke: rgba(var(--color-rgb), 0.4); stroke-width: 2; stroke-dasharray: 10 6; }
+.v-eslabon { stroke: var(--color); stroke-width: 24; stroke-linecap: round; }
+.v-junta { fill: var(--bs-body-bg); stroke: var(--color); stroke-width: 6; }
+.v-pinza { fill: none; stroke: var(--bs-body-color); stroke-width: 5; stroke-linecap: round; }
+.v-punta { fill: var(--color); }
+
+.v-guia { stroke: var(--bs-border-color); stroke-width: 44; stroke-linecap: round; opacity: 0.5; }
+.v-zona { fill: none; stroke: var(--bs-border-color); stroke-width: 3; stroke-dasharray: 10 6; }
+.v-zona.ocupada { fill: rgba(var(--bs-warning-rgb), 0.18); stroke: var(--bs-warning); }
+.v-eje { fill: none; stroke: var(--bs-secondary-color); stroke-width: 2; }
+.v-sector { fill: rgba(var(--bs-secondary-rgb), 0.1); stroke: var(--bs-border-color); stroke-width: 2; }
+
+.v-pieza { stroke: var(--bs-body-bg); stroke-width: 2; }
+.v-pieza.cola { fill: var(--bs-secondary-color); }
+.v-pieza.cat0 { fill: var(--bs-cyan); }
+.v-pieza.cat1 { fill: var(--bs-pink); }
+.v-pieza.cat2 { fill: var(--bs-purple); }
+.v-sector.cat0 { stroke: var(--bs-cyan); }
+.v-sector.cat1 { stroke: var(--bs-pink); }
+.v-sector.cat2 { stroke: var(--bs-purple); }
+
+.v-texto { fill: var(--bs-secondary-color); font-size: 20px; }
+.v-texto.v-cuenta { fill: var(--bs-body-color); font-size: 34px; font-weight: 600; }
+.v-texto.robot-1, .v-texto.robot-2 { fill: var(--color); font-weight: 600; }
+
+/* Pruebas: LEDs */
+.leds { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.75rem; }
+
+.led {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 0.25rem;
+}
+
+.dot {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--bs-secondary-bg);
+  border: 1px solid var(--bs-border-color);
+  transition: background 0.15s, box-shadow 0.15s;
+}
+.led.on .dot {
+  background: var(--bs-success);
+  box-shadow: 0 0 14px var(--bs-success);
+}
+
+.log {
+  max-height: 260px;
+  overflow: auto;
+  font: 0.85rem/1.5 var(--bs-font-monospace);
+  white-space: pre-wrap;
+  word-break: break-all;
+}

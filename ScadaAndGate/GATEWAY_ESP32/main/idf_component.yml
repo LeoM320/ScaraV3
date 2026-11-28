@@ -1,0 +1,4 @@
+## Componentes externos que descarga idf.py (quedan en managed_components/)
+dependencies:
+  idf:
+    version: '>=5.0'

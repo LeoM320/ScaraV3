@@ -1,0 +1,80 @@
+# Configuracion propia del gateway (menuconfig > "Gateway SCARA")
+menu "Gateway SCARA"
+
+    menu "WiFi"
+        config GW_STA_IP
+            string "STA: IP fija (vacio = DHCP)"
+            default "192.168.123.43"
+            help
+                El SCADA espera al gateway en esta IP. Dejar vacio para usar DHCP.
+
+        config GW_STA_NETMASK
+            string "STA: mascara (solo con IP fija)"
+            default "255.255.255.0"
+    endmenu
+
+    menu "TCP / UNER (SCADA)"
+        config GW_TCP_PUERTO
+            int "Puerto del servidor TCP"
+            default 30000
+
+        config GW_TCP_RX_TIMEOUT_S
+            int "Segundos sin recibir nada para dar por caido al SCADA"
+            default 5
+    endmenu
+
+    menu "Modbus RTU por RS-485 (los dos robots)"
+        config GW_MB_UART
+            int "Numero de UART"
+            default 2
+            range 1 2
+
+        config GW_MB_TX
+            int "GPIO TX (DI del transceptor)"
+            default 4
+
+        config GW_MB_RX
+            int "GPIO RX (RO del transceptor)"
+            default 5
+
+        config GW_MB_DE
+            int "GPIO DE/RE (lo maneja la UART en modo RS-485)"
+            default 6
+
+        config GW_MB_BAUD
+            int "Baudrate (8E1)"
+            default 115200
+
+        config GW_MB_TIMEOUT_MS
+            int "Timeout de respuesta de un esclavo (ms)"
+            default 100
+
+        config GW_MB_PAUSA_MS
+            int "Pausa entre consultas (ms)"
+            default 10
+
+        config GW_MB_FALLOS_OFFLINE
+            int "Consultas fallidas seguidas para marcar un robot offline"
+            default 3
+
+        config GW_MB_REINTENTO_OFFLINE_MS
+            int "Cada cuanto se consulta un robot offline (ms)"
+            default 1000
+    endmenu
+
+    menu "Consola del STM32 (UART directa, tramas UNER)"
+        config GW_CON_UART
+            int "Numero de UART"
+            default 1
+            range 1 2
+
+        config GW_CON_TX
+            int "GPIO TX (a PB7 del STM32, conector P2)"
+            default 17
+
+        config GW_CON_RX
+            int "GPIO RX (a PB6 del STM32, conector P2)"
+            default 18
+    endmenu
+
+endmenu

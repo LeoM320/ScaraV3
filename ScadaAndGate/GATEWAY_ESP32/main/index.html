@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SCARA HMI / SCADA</title>
+<!--
+  Una sola pagina para los dos usos:
+  - HMI: entrando por el AP del ESP32 (http://192.168.4.1). Visualizacion y control.
+  - SCADA: servida por el servidor Node del SCADA. Solo visualizacion.
+  El modo inicial sale de "fuente" en /api/estado (gateway -> HMI, scada -> SCADA) y el boton
+  "Modo" lo cambia. Sin librerias externas: el AP no tiene internet.
+
+  API (igual en el ESP32 y en el servidor Node):
+  GET  /api/estado                -> {"fuente","r":[{"online","n","reg":[64 registros crudos]}, ...]}  (n = 24: robot que solo cumple el acuerdo)
+  POST /api/escribir?r=&reg=&v=   -> escribe un registro (40001..40064) de un robot
+  POST /api/consola  c=<linea>    -> linea de consola a nuestro STM32
+  GET  /api/log?desde=n           -> salida de la consola (X-Log-Total = proxima posicion)
+  GET/POST /api/wifi, GET /api/wifi/redes
+-->
+<style>
+:root{--bg:#10151c;--card:#1a222d;--bd:#2c3846;--tx:#e6edf3;--mut:#8b98a8;--ok:#3fb950;--warn:#d29922;--err:#f85149;--acc:#58a6ff}
+*{box-sizing:border-box}
+body{margin:0;padding:8px;background:var(--bg);color:var(--tx);font:14px system-ui,sans-serif;display:flex;flex-direction:column;gap:8px;min-height:100vh}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:8px 12px}
+.mut{color:var(--mut)}.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}
+button,select,input{background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:6px 10px;font:inherit}
+button{background:var(--card);cursor:pointer}
+button:disabled{opacity:.4;cursor:not-allowed}
+input[type=number]{width:80px}
+.em{background:#8b1a1a;border-color:var(--err);font-weight:bold}
+/* Encabezado */
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+header h1{font-size:18px;margin:0 8px 0 0}
+#modo{font-weight:bold}
+.sp{flex:1}
+/* Indicadores */
+.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+.kpi .card{text-align:center}
+.kpi small{color:var(--mut)}
+.kpi b{display:block;font-size:20px}
+/* Vista y robots */
+.main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:8px}
+.robots{display:flex;flex-direction:column;gap:8px}
+svg{width:100%;height:auto;display:block}
+.v-txt{fill:var(--mut);font-size:16px}
+h3{margin:0 0 4px;font-size:15px}
+h4{margin:6px 0 2px;font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+.f{display:flex;justify-content:space-between;gap:6px}
+.led{display:inline-block;width:9px;height:9px;border-radius:50%;margin:0 3px 0 8px;background:#30363d}
+.led.on{background:var(--warn)}.led.bad{background:var(--err)}.led.good{background:var(--ok)}
+details summary{cursor:pointer;color:var(--acc);margin-top:6px}
+/* Control (solo HMI) */
+.hmi{display:none}
+body.m-hmi .hmi{display:flex}
+body.m-hmi .hmi.blk{display:block}
+.ctl{flex-wrap:wrap;gap:8px;align-items:flex-start}
+fieldset{border:1px solid var(--bd);border-radius:6px;padding:6px 10px;margin:0;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+legend{color:var(--mut);font-size:12px;padding:0 4px}
+#log{height:160px;margin:6px 0 0;overflow:auto;background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:4px 6px;font:12px ui-monospace,Consolas,monospace;white-space:pre-wrap}
+#clin{flex:1;min-width:160px}
+/* Dialogo WiFi */
+dialog{background:var(--card);color:var(--tx);border:1px solid var(--bd);border-radius:8px;width:min(420px,94vw);padding:14px 16px}
+dialog::backdrop{background:#0008}
+dialog h3{margin:0 0 8px}
+dialog label{display:block;margin:8px 0 2px;color:var(--mut);font-size:12px}
+dialog input{width:100%}
+dialog .bot{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
+/* Celulares: una sola columna y botones mas grandes */
+@media (max-width:900px){
+  .main{grid-template-columns:1fr}
+  button{padding:10px 14px}
+  fieldset{width:100%}
+}
+</style>
+</head>
+<body>
+
+<header class="card">
+  <h1>SCARA</h1>
+  <button id="modo" title="Cambiar entre HMI (control) y SCADA (solo visualización)">Modo: -</button>
+  <span id="con" class="mut">Conectando…</span>
+  <span class="sp"></span>
+  <button id="bw" class="hmi">WiFi: -</button>
+</header>
+
+<!-- Indicadores generales -->
+<div class="kpi">
+  <div class="card"><small>Robot 1</small><b id="k1">-</b></div>
+  <div class="card"><small>Robot 2</small><b id="k2">-</b></div>
+  <div class="card"><small>Piezas (R1 + R2)</small><b id="kp">-</b></div>
+  <div class="card"><small>Zona intermedia</small><b id="kz">-</b></div>
+  <div class="card"><small>Enlace CAN</small><b id="kc">-</b></div>
+  <div class="card"><small>Velocidad</small><b id="kv">-</b></div>
+</div>
+
+<!-- Mando general (solo HMI) -->
+<div class="card hmi ctl">
+  <button id="bi">Iniciar ciclo</button>
+  <button id="bd">Detener / rearmar</button>
+  <button id="be" class="em">EMERGENCIA</button>
+  <fieldset><legend>Velocidad de los dos</legend>
+    <input id="vel" type="range" min="1" max="100" value="50"><b id="velv">50 %</b>
+  </fieldset>
+  <span id="gmsg" class="mut"></span>
+</div>
+
+<div class="main">
+  <div class="card">
+    <!-- Vista superior. Mundo en mm, y hacia arriba (por eso scale(1,-1)). -->
+    <svg viewBox="-700 -330 1400 560" preserveAspectRatio="xMidYMid meet">
+      <g transform="scale(1,-1)"><g id="vista"></g></g>
+      <text id="t1" class="v-txt" x="-300" y="170" text-anchor="middle">R1</text>
+      <text id="t2" class="v-txt" x="300" y="170" text-anchor="middle">R2</text>
+    </svg>
+  </div>
+  <div class="robots"><div class="card" id="c1"></div><div class="card" id="c2"></div></div>
+</div>
+
+<!-- Control por robot y consola (solo HMI) -->
+<div class="card hmi ctl">
+  <fieldset><legend>Robot</legend>
+    <select id="cr"><option value="1">1</option><option value="2">2</option></select>
+    <select id="crol" title="Rol CAN (40001)"><option value="0">solo</option><option value="1">maestro</option><option value="2">esclavo</option></select>
+    <button id="brol">Fijar rol</button>
+  </fieldset>
+  <fieldset><legend>Homing</legend>
+    <button data-a="4">Brazo</button><button data-a="5">Extremo</button>
+  </fieldset>
+  <fieldset><legend>Punto (mm)</legend>
+    X <input id="cx" type="number" step="0.1"> Y <input id="cy" type="number" step="0.1">
+    <button data-a="1">Ir</button><button data-a="2">Guardar A</button><button data-a="3">Guardar B</button>
+  </fieldset>
+  <span id="cmsg" class="mut"></span>
+</div>
+
+<div class="card hmi blk">
+  <h3>Consola de nuestro robot <span class="mut">(UART directa, depuración)</span></h3>
+  <div class="ctl" style="display:flex">
+    <input id="clin" maxlength="60" placeholder="ej. pos, ciclo, sensores, mot homing" autocomplete="off">
+    <button id="cen">Enviar</button>
+    <button data-c="pos">pos</button><button data-c="ciclo">ciclo</button><button data-c="fin">fin</button>
+  </div>
+  <pre id="log"></pre>
+</div>
+
+<div class="card" id="al"></div>
+
+<dialog id="dw">
+  <h3>Red WiFi del ESP32</h3>
+  <div id="west"></div>
+  <form id="fw">
+    <label>Red (SSID) <button type="button" id="wbus">Buscar redes</button></label>
+    <div id="wred" style="max-height:130px;overflow:auto"></div>
+    <input id="wssid" maxlength="32" required autocomplete="off">
+    <label>Clave (vacía = red abierta; mínimo 8)</label><input id="wpass" type="password" maxlength="63" autocomplete="new-password">
+    <label>IP fija (vacía = DHCP)</label><input id="wip" maxlength="15" placeholder="ej. 192.168.123.43" autocomplete="off">
+    <div class="mut" style="margin-top:8px;font-size:12px">Queda guardada en el ESP32. Si entraste por la red vieja se corta: entrá por la red <b>Red1</b> en http://192.168.4.1.</div>
+    <div id="wmsg" class="mut" style="margin-top:6px"></div>
+    <div class="bot"><button type="button" id="wcer">Cerrar</button><button type="submit">Guardar y conectar</button></div>
+  </form>
+</dialog>
+
+<script>
+'use strict';
+/* ================================================================== CONFIGURACION */
+// La vista esta en el SISTEMA COMUN del acuerdo (origen en el centro de la zona I, mm). Las
+// posiciones y puntos que llegan por Modbus ya vienen en ese sistema. La base de cada robot
+// nuestro la manda el robot (40025..40027, "config base"); si esta en 0 se usa la de aca.
+var L1 = 200, L2 = 200;
+var BASE = [{x: -300, y: -140, c: '#f0883e'}, {x: 300, y: -140, c: '#3fb950'}];
+
+/* ============================================================ MAPA DE REGISTROS */
+// Offset de cada registro (registro = offset + 40001). Igual que Src/registros.h del STM32.
+// 0..23 son los del acuerdo entre grupos; desde 24 son solo nuestros.
+var R = {ROL: 0, ERROR: 1, PIEZA: 2, ZONA: 3, SYNC_CAN: 4, PIEZAS: 5, PA: 6, PB: 7, EN_CICLO: 8, LARGO: 9,
+  VH: 10, VC: 11, CAT1: 12, CAT2: 13, CAT3: 14, CAT: 15, VUELTA: 16,
+  X: 19, Y: 20, HOMBRO: 21, CODO: 22, ERRXY: 23,
+  BX: 24, BY: 25, BG: 26, CAN: 28, SYNC: 29, CMD_X: 30, CMD_Y: 31, ACCION: 32, CICLO: 33,
+  EMERG: 34, VEL: 35, ESTADO: 36, PASO: 37, Z: 38, GIRO: 39, S: 40};
+var REG_CMD_X = 40031, REG_CMD_Y = 40032, REG_ACCION = 40033, REG_CICLO = 40034, REG_EMERG = 40035, REG_VEL = 40036;
+var ESTADO = ['-', 'Manual', 'Ciclo', 'Falla', 'Emergencia'], ECLS = ['mut', 'warn', 'ok', 'err', 'err'];
+var PASO = ['-', 'subiendo', 'esperando al otro', 'confirmando interlock', 'yendo', 'toma: cerrar garra',
+  'toma: bajar', 'toma: girar al inicio', 'toma: barrido', 'toma: abrir garra', 'toma: orientar',
+  'toma: bajar a la pieza', 'toma: cerrar sobre la pieza', 'dejado: bajar', 'dejado: soltar'];
+var ROL = ['solo', 'maestro', 'esclavo'], SYNC = {0: '-', 1: 'lleva pieza / espera en I', 2: 'disponible', 3: 'retirada'};
+var ERROR = ['OK', 'emergencia', 'falla'];
+var IMAN = ['no responde', 'NO', 'DÉBIL', 'OK', 'FUERTE'];
+var PARADA = ['-', 'final axial', 'final de giro', 'motor A sin pulsos', 'motor B sin pulsos', '-', 'fondo'];
+
+/** Pasa los 64 registros crudos a un objeto con unidades. */
+function decodificar(q) {
+  var priv = !(q.n < 64), g = q.reg.slice();
+  if (!priv) {		/* robot del otro grupo: lo que no esta en el acuerdo no significa nada */
+    for (var i = 24; i < g.length; i++) g[i] = 0;
+  }
+  /* Punto del acuerdo: byte alto X, bajo Y, cm en int8 -> mm. */
+  var cm = function (b) { return (b > 127 ? b - 256 : b) * 10; };
+  var pt = function (i) { return [cm(g[i] >> 8), cm(g[i] & 255)]; };
+  var s = function (i) { return g[i] > 32767 ? g[i] - 65536 : g[i]; }, d = function (i) { return s(i) / 10; };
+  return {online: q.online, priv: priv, rol: g[R.ROL], error: g[R.ERROR], pieza: g[R.PIEZA], zona: g[R.ZONA],
+    syncCan: g[R.SYNC_CAN], ciclo: g[R.EN_CICLO], vh: g[R.VH], vc: g[R.VC], emerg: g[R.EMERG], vel: g[R.VEL],
+    estado: g[R.ESTADO], paso: g[R.PASO], z: d(R.Z), giro: d(R.GIRO), piezas: g[R.PIEZAS],
+    x: d(R.X), y: d(R.Y), q1: d(R.HOMBRO), q2: d(R.CODO), errxy: d(R.ERRXY),
+    a: pt(R.PA), b: pt(R.PB), base: [d(R.BX), d(R.BY), d(R.BG)], can: g[R.CAN], sync: g[R.SYNC],
+    vuelta: g[R.VUELTA] / 10, s: g.slice(R.S), raw: g};
+}
+
+/* ======================================================================== VISTA */
+var $ = function (i) { return document.getElementById(i); };
+var NS = 'http://www.w3.org/2000/svg', estado = null, robots = [], fallos = 0, modoHmi = null;
+
+function el(t, a) { var e = document.createElementNS(NS, t); for (var k in a) e.setAttribute(k, a[k]); $('vista').appendChild(e); return e; }
+function rad(g) { return g * Math.PI / 180; }
+function fila(a, b) { return '<div class="f"><span class="mut">' + a + '</span><span>' + b + '</span></div>'; }
+function led(on, t, cls) { return '<span class="led ' + (on ? (cls || 'on') : '') + '"></span>' + t; }
+function txt(t) { var e = document.createElement('div'); e.textContent = t; return e.innerHTML; }
+
+/** Dibuja los dos brazos y sus puntos A y B (la zona intermedia es el B del maestro). */
+function dibujar() {
+  $('vista').textContent = '';
+  robots.forEach(function (q, i) {
+    var col = q.online ? BASE[i].c : '#6e7681';
+    [['A', q.a], ['B', q.b]].forEach(function (p) {
+      if (!q.online) return;
+      var px = p[1][0], py = p[1][1];
+      el('rect', {x: px - 20, y: py - 20, width: 40, height: 40, fill: 'none', stroke: col, 'stroke-dasharray': '6 4'});
+      el('text', {x: px, y: -py + 36, class: 'v-txt', 'text-anchor': 'middle', transform: 'scale(1,-1)'}).textContent = p[0] + (i + 1);
+    });
+    if (!q.online) return;
+    if (!q.priv) {		/* del otro grupo no se sabe la base: solo la punta */
+      el('circle', {cx: q.x, cy: q.y, r: 12, fill: 'none', stroke: col, 'stroke-width': 4});
+      if (q.pieza) el('circle', {cx: q.x, cy: q.y, r: 8, fill: '#58a6ff'});
+      return;
+    }
+    var hay = q.base[0] || q.base[1] || q.base[2];
+    var b = hay ? {x: q.base[0], y: q.base[1]} : BASE[i], g0 = hay ? q.base[2] : 0;
+    var x1 = b.x + L1 * Math.cos(rad(g0 + q.q1)), y1 = b.y + L1 * Math.sin(rad(g0 + q.q1));
+    var x2 = x1 + L2 * Math.cos(rad(g0 + q.q1 + q.q2)), y2 = y1 + L2 * Math.sin(rad(g0 + q.q1 + q.q2));
+    el('line', {x1: b.x, y1: b.y, x2: x1, y2: y1, stroke: col, 'stroke-width': 16, 'stroke-linecap': 'round'});
+    el('line', {x1: x1, y1: y1, x2: x2, y2: y2, stroke: col, 'stroke-width': 12, 'stroke-linecap': 'round'});
+    el('circle', {cx: b.x, cy: b.y, r: 14, fill: '#10151c', stroke: col, 'stroke-width': 4});
+    el('circle', {cx: x1, cy: y1, r: 8, fill: '#10151c', stroke: col, 'stroke-width': 3});
+    if (q.pieza) el('circle', {cx: x2, cy: y2, r: 10, fill: '#58a6ff'});
+  });
+}
+
+/** Bloque de sensores 40041..40064 (solo nuestro STM32 lo tiene). */
+function sensores(q) {
+  var s = q.s, e = s[13], f = s[0];
+  if (!s[18]) return '';      // segundos desde el arranque en 0: el robot no tiene el bloque
+  var tof = function (v) { return v == 65535 ? 'no responde' : v == 65534 ? 'sin medida' : v >= 8190 ? 'fuera de rango' : v + ' mm'; };
+  var enc = function (v, im) { return v == 65535 ? 'no responde' : v + ' (' + IMAN[im] + ')'; };
+  var i16 = function (v) { return v > 32767 ? v - 65536 : v; };
+  var a = function (v) { return (i16(v) / 10).toFixed(1); };
+  return '<details><summary>Sensores</summary>' +
+    '<h4>Finales</h4><div>' + led(f & 1, 'hombro') + led(f & 2, 'codo') + led(f & 8, 'axial') + led(f & 16, 'giro') + '</div>' +
+    '<div>' + led(f & 4, 'botón emerg.', 'bad') + led(f & 64, 'emerg. remota', 'bad') + led(f & 32, 'PCF8574', 'good') + '</div>' +
+    '<h4>Distancia</h4>' + fila('TOF1 / TOF2', tof(s[1]) + ' / ' + tof(s[2])) +
+    '<h4>Encoders</h4>' + fila('Hombro', enc(s[3], s[5] & 255)) + fila('Codo', enc(s[4], s[5] >> 8)) +
+    '<h4>Lazos</h4>' + fila('Hombro ' + (e & 8 ? 'ON' : 'off'), a(s[6]) + '° → ' + a(s[8]) + '°') +
+    fila('Codo ' + (e & 16 ? 'ON' : 'off'), a(s[7]) + '° → ' + a(s[9]) + '°') +
+    '<h4>Servos</h4>' + fila('Hombro / codo / garra', a(s[10]) + ' / ' + a(s[11]) + ' / ' + a(s[12])) +
+    '<h4>Extremo</h4>' + fila('Motor A / B', i16(s[14]) + ' / ' + i16(s[15]) + ' flancos' + (e & 512 ? ' (moviendo)' : '')) +
+    fila('Última parada', PARADA[s[16]] || s[16]) +
+    fila('Homing h / c / extremo', (s[17] & 15) + ' / ' + ((s[17] >> 4) & 15) + ' / ' + (s[17] >> 8)) +
+    '<h4>Enlace</h4>' + fila('Modbus ok / CRC mal', s[19] + ' / ' + s[20]) + fila('Encendido hace', s[18] + ' s') +
+    '</details>';
+}
+
+/** Tarjeta de un robot. */
+function tarjeta(i, q) {
+  var est = !q.online ? '<span class="err">sin respuesta</span>' :
+    q.estado ? '<span class="' + ECLS[q.estado] + '">' + ESTADO[q.estado] + '</span>' :
+    '<span class="' + (q.error ? 'err' : 'ok') + '">' + (ERROR[q.error] || q.error) + '</span>';
+  var otro = q.can >> 8;
+  $('c' + (i + 1)).innerHTML = '<h3 style="color:' + BASE[i].c + '">Robot ' + (i + 1) + ' <span class="mut">' + (ROL[q.rol] || q.rol) +
+    (q.priv ? '' : ' · solo acuerdo') + '</span></h3>' +
+    fila('Estado', est) + (q.paso ? fila('Paso', PASO[q.paso] || q.paso) : '') +
+    fila('X / Y', q.x.toFixed(1) + ' / ' + q.y.toFixed(1) + ' mm') +
+    fila('θ1 / θ2', q.q1.toFixed(1) + '° / ' + q.q2.toFixed(1) + '°') +
+    fila('Z / giro', q.z.toFixed(1) + ' mm / ' + q.giro.toFixed(0) + '°') +
+    fila('Pieza / zona I', (q.pieza ? 'sí' : 'no') + ' / ' + (q.zona ? 'dentro' : 'fuera')) +
+    fila('Piezas movidas', q.piezas) +
+    fila('Velocidad / h / c', q.vel + ' % / ' + q.vh + ' % / ' + q.vc + ' %') +
+    fila('A / B (cm del acuerdo)', q.a.join(', ') + ' / ' + q.b.join(', ') + ' mm') +
+    (q.vuelta ? fila('Última vuelta', q.vuelta.toFixed(1) + ' s') : '') +
+    (q.priv ? fila('Base (sistema común)', q.base[0] + ', ' + q.base[1] + ' mm · ' + q.base[2] + '°') : '') +
+    fila('CAN', (!q.priv ? '<span class="mut">sync ' + (SYNC[q.syncCan] || q.syncCan) + '</span>' :
+      (q.can & 1) ? '<span class="ok">enlace</span>' : '<span class="mut">sin enlace</span>') +
+      (q.can & 2 ? ' · tengo zona' : '') + (q.can & 4 ? ' · el otro tiene zona' : '') + (otro ? ' · otro: ' + (ESTADO[otro] || otro) : '')) +
+    fila('Sync pieza yo / otro', (SYNC[q.sync & 255] || (q.sync & 255)) + ' / ' + (SYNC[q.sync >> 8] || (q.sync >> 8))) +
+    sensores(q);
+}
+
+/** Pinta todo con la ultima lectura. */
+function pintar() {
+  robots.forEach(function (q, i) {
+    var k = $('k' + (i + 1));
+    k.textContent = !q.online ? 'offline' : q.estado ? ESTADO[q.estado] : (ERROR[q.error] || '?');
+    k.className = !q.online ? 'err' : q.estado ? ECLS[q.estado] : (q.error ? 'err' : 'ok');
+    tarjeta(i, q);
+  });
+  var on = robots.filter(function (q) { return q.online; });
+  $('kp').textContent = on.reduce(function (t, q) { return t + q.piezas; }, 0);
+  var zona = robots.map(function (q, i) { return q.online && q.zona ? 'R' + (i + 1) : ''; }).filter(Boolean);
+  $('kz').textContent = zona.length ? zona.join(' + ') : 'libre';
+  $('kz').className = zona.length > 1 ? 'err' : zona.length ? 'warn' : 'ok';
+  var can = on.some(function (q) { return q.can & 1; });
+  $('kc').textContent = can ? 'OK' : 'sin enlace'; $('kc').className = can ? 'ok' : 'mut';
+  $('kv').textContent = on.length ? on[0].vel + ' %' : '-';
+  dibujar();
+  var a = [];
+  robots.forEach(function (q, i) {
+    var n = 'Robot ' + (i + 1) + ': ';
+    if (!q.online) a.push(n + 'sin respuesta Modbus');
+    else if (q.estado == 4 || q.error == 1) a.push(n + 'EMERGENCIA');
+    else if (q.estado == 3 || q.error == 2) a.push(n + 'falla en el ciclo (Detener / rearmar)');
+  });
+  if (zona.length > 1) a.push('Los dos robots en la zona intermedia');
+  $('al').innerHTML = a.length ? a.map(function (t) { return '<div class="err">' + t + '</div>'; }).join('') : '<span class="ok">Sin alarmas</span>';
+}
+
+/* ======================================================================= ESTADO */
+function pedir() {
+  fetch('/api/estado', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (e) {
+    estado = e;
+    robots = e.r.map(decodificar);
+    if (modoHmi === null) ponerModo(e.fuente != 'scada');
+    pintar();
+    fin(true);
+  }).catch(function () { fin(false); });
+}
+function fin(ok) {
+  fallos = ok ? 0 : fallos + 1;
+  var c = $('con');
+  c.textContent = fallos > 2 ? 'Sin conexión' : 'Conectado' + (estado && estado.fuente == 'scada' ? ' (servidor SCADA)' : ' (gateway)');
+  c.className = fallos > 2 ? 'err' : 'ok';
+  setTimeout(pedir, 300);
+}
+
+/* ========================================================================= MODO */
+function ponerModo(hmi) {
+  modoHmi = hmi;
+  document.body.className = hmi ? 'm-hmi' : '';
+  $('modo').textContent = 'Modo: ' + (hmi ? 'HMI' : 'SCADA');
+}
+$('modo').onclick = function () { ponerModo(!modoHmi); };
+
+/* ====================================================================== CONTROL */
+/** Escribe un registro de un robot. Devuelve una promesa que falla si el robot no confirmo. */
+function escribir(r, reg, v) {
+  return fetch('/api/escribir?r=' + r + '&reg=' + reg + '&v=' + (v & 0xFFFF), {method: 'POST'}).then(function (x) {
+    if (!x.ok) return x.text().then(function (t) { throw new Error(t || 'error ' + x.status); });
+  });
+}
+/** Escribe en todos los robots en linea (con propio, solo en los nuestros); informa en msg. */
+function aTodos(reg, v, msg, texto, propio) {
+  var r = robots.map(function (q, i) { return q.online && (!propio || q.priv) ? i + 1 : 0; }).filter(Boolean);
+  if (!r.length) { $(msg).textContent = 'Ningún robot en línea'; $(msg).className = 'err'; return; }
+  Promise.all(r.map(function (i) { return escribir(i, reg, v).then(function () { return 'R' + i + ' ok'; }, function (e) { return 'R' + i + ': ' + e.message; }); }))
+    .then(function (res) { $(msg).textContent = texto + ': ' + res.join(', '); $(msg).className = 'mut'; });
+}
+function avisar(msg, p, texto) {
+  $(msg).textContent = texto + '…'; $(msg).className = 'mut';
+  p.then(function () { $(msg).textContent = texto + ': ok'; $(msg).className = 'ok'; },
+    function (e) { $(msg).textContent = texto + ': ' + e.message; $(msg).className = 'err'; });
+}
+
+$('bi').onclick = function () { aTodos(REG_CICLO, 1, 'gmsg', 'Iniciar', true); };
+$('bd').onclick = function () { aTodos(REG_CICLO, 0, 'gmsg', 'Detener', true); };
+$('be').onclick = function () {
+  var parado = robots.some(function (q) { return q.emerg; });
+  aTodos(REG_EMERG, parado ? 0 : 1, 'gmsg', parado ? 'Liberar emergencia' : 'EMERGENCIA', true);
+};
+$('vel').oninput = function () { $('velv').textContent = this.value + ' %'; };
+$('vel').onchange = function () { aTodos(REG_VEL, +this.value, 'gmsg', 'Velocidad', true); };
+
+$('brol').onclick = function () { avisar('cmsg', escribir($('cr').value, 40001, +$('crol').value), 'Rol'); };
+document.querySelectorAll('[data-a]').forEach(function (b) {
+  b.onclick = function () {
+    var r = $('cr').value, a = +b.dataset.a, p, q = robots[r - 1];
+    if (q && !q.priv) { $('cmsg').textContent = 'R' + r + ' solo tiene los registros del acuerdo'; $('cmsg').className = 'err'; return; }
+    if (a <= 3) {
+      var x = parseFloat($('cx').value), y = parseFloat($('cy').value);
+      if (isNaN(x) || isNaN(y)) { $('cmsg').textContent = 'Faltan X e Y'; $('cmsg').className = 'err'; return; }
+      p = escribir(r, REG_CMD_X, Math.round(x * 10)).then(function () { return escribir(r, REG_CMD_Y, Math.round(y * 10)); })
+        .then(function () { return escribir(r, REG_ACCION, a); });
+    } else {
+      p = escribir(r, REG_ACCION, a);
+    }
+    avisar('cmsg', p, 'R' + r + ' ' + b.textContent);
+  };
+});
+
+/* ====================================================================== CONSOLA */
+function consola(c) {
+  avisar('cmsg', fetch('/api/consola', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'c=' + encodeURIComponent(c)}).then(function (x) {
+    if (!x.ok) return x.text().then(function (t) { throw new Error(t || 'error ' + x.status); });
+  }), '"' + c + '"');
+}
+$('cen').onclick = function () { var l = $('clin').value.trim(); if (l) consola(l); };
+$('clin').onkeydown = function (e) { if (e.key == 'Enter') $('cen').onclick(); };
+document.querySelectorAll('[data-c]').forEach(function (b) { b.onclick = function () { consola(b.dataset.c); }; });
+
+var logDesde = 0;
+function leerLog() {
+  if (!modoHmi) return setTimeout(leerLog, 1000);
+  fetch('/api/log?desde=' + logDesde, {cache: 'no-store'}).then(function (x) {
+    var t = Number(x.headers.get('X-Log-Total'));
+    return x.text().then(function (s) {
+      var l = $('log'), abajo = l.scrollTop + l.clientHeight >= l.scrollHeight - 4;
+      if (s) { l.textContent = (l.textContent + s).slice(-8000); if (abajo) l.scrollTop = l.scrollHeight; }
+      if (!isNaN(t)) logDesde = t;
+    });
+  }).catch(function () {}).then(function () { setTimeout(leerLog, 500); });
+}
+
+/* ========================================================================= WIFI */
+var MOTIVO = {201: 'no encuentra la red', 15: 'clave incorrecta', 202: 'clave incorrecta', 204: 'clave incorrecta', 203: 'el router rechazó la conexión', 210: 'seguridad no soportada', 211: 'seguridad no soportada'};
+var SEG = ['abierta', 'WEP', 'WPA', 'WPA2', 'WPA/WPA2', 'empresarial (no sirve)', 'WPA3', 'WPA2/WPA3'];
+function wifi() {
+  if (!modoHmi) return;
+  fetch('/api/wifi', {cache: 'no-store'}).then(function (x) { return x.json(); }).then(function (w) {
+    var est = w.conectado ? '<span class="ok">conectado, IP ' + w.ip + '</span>' :
+      '<span class="warn">conectando' + (w.motivo ? ' (' + (MOTIVO[w.motivo] || 'motivo ' + w.motivo) + ')' : '') + '</span>';
+    $('bw').textContent = 'WiFi: ' + w.ssid + ' · ' + (w.conectado ? w.ip : 'sin conexión');
+    $('west').innerHTML = fila('Red', txt(w.ssid)) + fila('Estado', est) + fila('IP fija', w.ip_fija || 'no (DHCP)') +
+      fila('SCADA (TCP)', w.conectado ? w.ip + ':' + w.puerto : '-') + fila('Red propia', w.ap + ' · http://' + w.ap_ip);
+    if (!$('dw').open || !$('wssid').value) { $('wssid').value = w.ssid; $('wip').value = w.ip_fija; }
+  }).catch(function () {});
+}
+$('bw').onclick = function () { $('wssid').value = ''; $('wpass').value = ''; $('wmsg').textContent = ''; $('wred').innerHTML = ''; wifi(); $('dw').showModal(); };
+$('wcer').onclick = function () { $('dw').close(); };
+$('wbus').onclick = function () {
+  $('wred').innerHTML = '<div class="mut">Buscando… (unos segundos)</div>';
+  fetch('/api/wifi/redes').then(function (x) { return x.json(); }).then(function (r) {
+    $('wred').innerHTML = r.length ? '' : '<div class="mut">No encontró redes de 2.4 GHz</div>';
+    r.forEach(function (a) {
+      if (!a.ssid) return;
+      var d = document.createElement('div');
+      d.className = 'f'; d.style.cursor = 'pointer';
+      d.innerHTML = '<span>' + txt(a.ssid) + '</span><span class="mut">' + (SEG[a.seg] || a.seg) + ' · ' + a.rssi + ' dBm</span>';
+      d.onclick = function () { $('wssid').value = a.ssid; $('wpass').focus(); };
+      $('wred').appendChild(d);
+    });
+  }).catch(function () { $('wred').innerHTML = '<div class="err">Sin respuesta</div>'; });
+};
+$('fw').onsubmit = function (ev) {
+  ev.preventDefault();
+  var p = $('wpass').value;
+  if (p.length > 0 && p.length < 8) { $('wmsg').textContent = 'La clave tiene que tener al menos 8 caracteres'; return; }
+  fetch('/api/wifi', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: 'ssid=' + encodeURIComponent($('wssid').value) + '&pass=' + encodeURIComponent(p) + '&ip=' + encodeURIComponent($('wip').value.trim())})
+    .then(function (x) { return x.text().then(function (t) { $('wmsg').textContent = x.ok ? 'Guardada. Conectando…' : t; $('wpass').value = ''; }); })
+    .catch(function () { $('wmsg').textContent = 'Sin respuesta (si estabas en la red vieja, entrá por Red1)'; });
+};
+
+setInterval(wifi, 2000);
+pedir();
+leerLog();
+</script>
+</body>
+</html>

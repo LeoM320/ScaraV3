@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="es" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SCADA SCARA</title>
+  <link rel="stylesheet" href="vendor/bootstrap/bootstrap.min.css">
+  <link rel="stylesheet" href="vendor/bootstrap-icons/bootstrap-icons.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="vh-100 d-flex flex-column">
+  <!-- Para agregar una pantalla nueva: un botón acá y un <div class="tab-pane fade"> abajo con el mismo id. -->
+  <nav class="navbar bg-body-tertiary border-bottom py-1">
+    <div class="container-fluid">
+      <span class="navbar-brand fw-bold"><i class="bi bi-robot me-2"></i>SCADA SCARA</span>
+      <ul class="nav nav-pills me-auto ms-3">
+        <li class="nav-item">
+          <button class="nav-link active" data-bs-toggle="pill" data-bs-target="#page-panel" type="button">Panel</button>
+        </li>
+        <li class="nav-item">
+          <button class="nav-link" data-bs-toggle="pill" data-bs-target="#page-estadisticas" type="button">Estadísticas</button>
+        </li>
+        <li class="nav-item">
+          <button class="nav-link" data-bs-toggle="pill" data-bs-target="#page-alarmas" type="button">Alarmas <span id="alarmas-cuenta" class="badge text-bg-danger"></span></button>
+        </li>
+        <li class="nav-item">
+          <button class="nav-link" data-bs-toggle="pill" data-bs-target="#page-sensores" type="button">Sensores</button>
+        </li>
+        <li class="nav-item">
+          <button class="nav-link" data-bs-toggle="pill" data-bs-target="#page-pruebas" type="button">Pruebas</button>
+        </li>
+      </ul>
+      <button id="enlace" type="button" class="badge ms-auto text-bg-danger border-0" data-bs-toggle="modal" data-bs-target="#m-esp" title="Cambiar IP y puerto del ESP32">ESP32 sin conexión</button>
+    </div>
+  </nav>
+
+  <main class="container-fluid flex-fill overflow-auto d-flex flex-column py-2 tab-content">
+
+    <!-- ===== Panel: todo entra en una pantalla, sin scroll (datos del gateway ESP32, ver panel.js) ===== -->
+    <div id="page-panel" class="tab-pane fade show active">
+
+      <!-- Indicadores -->
+      <div class="row g-2 mb-2">
+        <div class="col-6 col-lg-3">
+          <div class="card h-100"><div class="card-body py-2 d-flex align-items-center gap-3">
+            <i id="t-ciclo-icono" class="bi bi-pause-circle-fill fs-2"></i>
+            <div>
+              <div class="text-body-secondary small">Ciclo</div>
+              <div id="t-ciclo" class="fs-5 fw-semibold">Detenido</div>
+            </div>
+          </div></div>
+        </div>
+        <div class="col-6 col-lg-3">
+          <div class="card h-100"><div class="card-body py-2 d-flex align-items-center gap-3">
+            <i id="t-zona-icono" class="bi bi-unlock-fill fs-2"></i>
+            <div>
+              <div class="text-body-secondary small">Zona I</div>
+              <div id="t-zona" class="fs-5 fw-semibold">Libre</div>
+            </div>
+          </div></div>
+        </div>
+        <div class="col-6 col-lg-3">
+          <div class="card h-100"><div class="card-body py-2 d-flex align-items-center gap-3">
+            <i class="bi bi-box-seam fs-2 text-info"></i>
+            <div>
+              <div class="text-body-secondary small">Piezas procesadas</div>
+              <div id="t-piezas" class="fs-5 fw-semibold">0</div>
+            </div>
+          </div></div>
+        </div>
+        <div class="col-6 col-lg-3">
+          <div class="card h-100"><div class="card-body py-2 d-flex align-items-center gap-3">
+            <i class="bi bi-stopwatch fs-2 text-info"></i>
+            <div>
+              <div class="text-body-secondary small">Último ciclo</div>
+              <div id="t-tiempo" class="fs-5 fw-semibold">-</div>
+            </div>
+          </div></div>
+        </div>
+      </div>
+
+      <!-- Controles -->
+      <div class="card px-3 py-2 mb-2 flex-row flex-wrap align-items-center gap-3">
+        <div class="d-flex align-items-center gap-2">
+          <label for="velocidad">Velocidad</label>
+          <input id="velocidad" type="range" class="form-range rango" min="1" max="100" value="50">
+          <span id="velocidad-valor" class="valor">50%</span>
+        </div>
+        <span id="cmd-msg" class="small text-body-secondary"></span>
+        <div class="d-flex flex-wrap gap-2 ms-auto">
+          <button id="b-iniciar" class="btn btn-success"><i class="bi bi-play-fill"></i> Iniciar ciclo</button>
+          <button id="b-detener" class="btn btn-secondary"><i class="bi bi-stop-fill"></i> Detener ciclo</button>
+          <button id="b-emergencia" class="btn btn-danger">
+            <i id="b-emergencia-icono" class="bi bi-exclamation-octagon-fill"></i>
+            <span id="b-emergencia-texto">Parada de emergencia</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Vista 2D a la izquierda, robots a la derecha -->
+      <div class="row g-2 flex-fill panel-cuerpo">
+        <div class="col-lg-9 d-flex">
+          <div class="card flex-fill">
+            <div class="card-header py-1">Vista 2D · mm, origen (0, 0) en la caja de la zona I</div>
+            <div class="card-body p-2 d-flex">
+              <div id="vista2d" class="vista2d"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="col-lg-3 d-flex flex-column gap-2">
+          <div class="card flex-fill">
+            <div class="card-header py-1 d-flex justify-content-between align-items-center">
+              <span><i class="bi bi-robot text-primary me-2"></i>Robot 1 · A → I</span>
+              <span id="r1-estado" class="badge">-</span>
+            </div>
+            <div class="card-body py-2 d-flex flex-column justify-content-center">
+              <div class="row g-2 text-center">
+                <div class="col-6"><div class="text-body-secondary small">X (mm)</div><div id="r1-x" class="fs-5">-</div></div>
+                <div class="col-6"><div class="text-body-secondary small">Y (mm)</div><div id="r1-y" class="fs-5">-</div></div>
+                <div class="col-6"><div class="text-body-secondary small">Z (mm)</div><div id="r1-z" class="fs-5">-</div></div>
+                <div class="col-6"><div class="text-body-secondary small">Gripper</div><div id="r1-gripper" class="fs-5">-</div></div>
+              </div>
+              <div id="r1-angulos" class="text-center text-body-secondary small mt-1"></div>
+              <div class="progress mt-2" role="progressbar" aria-label="Avance del movimiento del Robot 1">
+                <div id="r1-progreso" class="progress-bar bg-primary"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card flex-fill">
+            <div class="card-header py-1 d-flex justify-content-between align-items-center">
+              <span><i class="bi bi-robot text-warning me-2"></i>Robot 2 · I → B</span>
+              <span id="r2-estado" class="badge">-</span>
+            </div>
+            <div class="card-body py-2 d-flex flex-column justify-content-center">
+              <div class="row g-2 text-center">
+                <div class="col-6"><div class="text-body-secondary small">X (mm)</div><div id="r2-x" class="fs-5">-</div></div>
+                <div class="col-6"><div class="text-body-secondary small">Y (mm)</div><div id="r2-y" class="fs-5">-</div></div>
+                <div class="col-6"><div class="text-body-secondary small">Z (mm)</div><div id="r2-z" class="fs-5">-</div></div>
+                <div class="col-6"><div class="text-body-secondary small">Gripper</div><div id="r2-gripper" class="fs-5">-</div></div>
+              </div>
+              <div id="r2-angulos" class="text-center text-body-secondary small mt-1"></div>
+              <div class="progress mt-2" role="progressbar" aria-label="Avance del movimiento del Robot 2">
+                <div id="r2-progreso" class="progress-bar bg-warning"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== Estadísticas ===== -->
+    <div id="page-estadisticas" class="tab-pane fade">
+      <div class="row g-3 justify-content-center">
+        <div class="col-lg-6">
+          <div class="card">
+            <div class="card-header"><i class="bi bi-boxes me-2"></i>Estadísticas</div>
+            <div class="card-body">
+              <dl class="row mb-0">
+                <dt class="col-8 fw-normal text-body-secondary">Piezas procesadas</dt><dd id="s-piezas" class="col-4 text-end mb-1">0</dd>
+                <dt class="col-8 fw-normal text-body-secondary">Último ciclo</dt><dd class="col-4 text-end mb-1"><span id="s-ciclo">-</span> s</dd>
+                <dt class="col-8 fw-normal text-body-secondary">Piezas cortas</dt><dd id="s-cat0" class="col-4 text-end mb-1">0</dd>
+                <dt class="col-8 fw-normal text-body-secondary">Piezas medias</dt><dd id="s-cat1" class="col-4 text-end mb-1">0</dd>
+                <dt class="col-8 fw-normal text-body-secondary">Piezas largas</dt><dd id="s-cat2" class="col-4 text-end mb-0">0</dd>
+              </dl>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== Alarmas ===== -->
+    <div id="page-alarmas" class="tab-pane fade">
+      <div class="row g-3 justify-content-center">
+        <div class="col-lg-6">
+          <div class="card">
+            <div class="card-header"><i class="bi bi-bell me-2"></i>Alarmas</div>
+            <ul id="alarmas" class="list-group list-group-flush"></ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== Sensores: todo el estado de cada robot (GET_ROBOT y GET_SENSORES) ===== -->
+    <div id="page-sensores" class="tab-pane fade">
+      <div class="row g-3">
+        <div class="col-lg-6">
+          <div class="card">
+            <div class="card-header"><i class="bi bi-robot text-primary me-2"></i>Robot 1</div>
+            <div id="sens1" class="card-body"></div>
+          </div>
+        </div>
+        <div class="col-lg-6">
+          <div class="card">
+            <div class="card-header"><i class="bi bi-robot text-warning me-2"></i>Robot 2</div>
+            <div id="sens2" class="card-body"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== Pruebas: LEDs del ESP32-S3 (enlace real, ver leds.js) ===== -->
+    <div id="page-pruebas" class="tab-pane fade">
+      <div class="row g-3 justify-content-center">
+        <div class="col-lg-8">
+          <div class="card mb-3">
+            <div class="card-header d-flex justify-content-between align-items-center">
+              LEDs del ESP32-S3
+              <span id="conn" class="badge text-bg-danger">sin conexión</span>
+            </div>
+            <div class="card-body">
+              <div id="leds" class="leds"></div>
+              <div class="actions d-flex flex-wrap gap-2 mt-3">
+                <button id="all-on" class="btn btn-outline-secondary">Todos ON</button>
+                <button id="all-off" class="btn btn-outline-secondary">Todos OFF</button>
+                <button id="read" class="btn btn-outline-secondary">Leer estado</button>
+              </div>
+              <p id="error" class="text-danger mt-3 mb-0" hidden></p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">Tramas UNER</div>
+            <div class="card-body">
+              <pre id="log" class="log mb-0"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div class="modal fade" id="m-esp" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered modal-sm">
+      <form class="modal-content" id="f-esp">
+        <div class="modal-header"><h5 class="modal-title">Conexión al ESP32</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+          <label class="form-label" for="esp-host">IP</label>
+          <input class="form-control" id="esp-host" required placeholder="192.168.4.1">
+          <label class="form-label mt-2" for="esp-port">Puerto</label>
+          <input class="form-control" id="esp-port" type="number" min="1" max="65535" required value="30000">
+          <div class="form-text">La IP la muestra la web del ESP (botón WiFi). Con la red Red1 es 192.168.4.1. Queda guardada.</div>
+          <div id="esp-msg" class="small mt-2"></div>
+        </div>
+        <div class="modal-footer"><button type="submit" class="btn btn-primary">Conectar</button></div>
+      </form>
+    </div>
+  </div>
+
+  <script src="vendor/bootstrap/bootstrap.bundle.min.js"></script>
+  <script src="cinematica.js"></script>
+  <script src="vista2d.js"></script>
+  <script src="panel.js"></script>
+  <script src="leds.js"></script>
+</body>
+</html>
