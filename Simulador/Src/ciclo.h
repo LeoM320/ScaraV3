@@ -28,6 +28,7 @@ enum {
 	P_D_RUTINA,			///< Dejado: baja, abre, mot homing y cierra la garra.
 	P_CAJA,				///< Toma: no habia caja; espera CAJA_REINTENTO_MS y vuelve a buscar.
 	P_ACERCA,			///< Zona ocupada: va al borde de la zona y despues espera ahi (P_ESPERA).
+	P_ESTACIONADO,		///< Esclavo: en B despues del homing, esperando "pieza disponible" del maestro.
 };
 
 extern uint8_t ciclo_pieza;

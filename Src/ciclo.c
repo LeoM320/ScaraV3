@@ -37,6 +37,10 @@
  * esta: va por el mismo camino hasta ZONA_ACERCA_MM afuera del circulo (paso P_ACERCA) y
  * espera ahi, asi entra apenas se libera.
  *
+ * Arranque del esclavo sin pieza: despues del homing va primero a B (fuera de la zona y del
+ * camino del maestro) y espera ahi (P_ESTACIONADO) hasta "pieza disponible"; recien entonces
+ * sale a tomar al intercambio (30/11/2026, a pedido).
+ *
  * Toma y dejado: las rutinas de tomar.c (las de "tomar avanzado" y "trasladar"): mot homing,
  * dos barridos con tof1, orienta, baja, cierra y se retira con mot homing; para dejar baja a
  * la misma profundidad, abre, se retira con mot homing y cierra la garra. Toda retirada
@@ -89,6 +93,7 @@ static uint8_t prueba;				///< 1 = solo una toma o un dejado ("ciclo toma|deja")
 static uint8_t brazo_usado;			///< 1 cuando el ciclo ya prendio los lazos (desde ahi tienen que seguir activos).
 static uint32_t sin_enlace_ms;	///< Desde cuando no hay enlace CAN (0 = hay enlace).
 static int8_t enlace = 1;		///< Enlace de esta vuelta: 1 hay, 0 cortado hace poco (pausa), -1 caido.
+static uint8_t estacionar;			///< Esclavo sin pieza al arrancar: va primero a B y espera ahi la pieza.
 static uint8_t zona_pide;			///< 1 si el recorrido que sigue entra a la zona (necesita el interlock).
 static uint8_t zona_destino;		///< 1 si el punto de destino del recorrido esta dentro de la zona.
 static uint8_t zona_estuvo;			///< 1 si en este recorrido la punta ya estuvo dentro de la zona.
@@ -630,6 +635,13 @@ int ciclo_actualizar(void)
 		if (!zona_destino && can_yo.interlock) {
 			can_yo.interlock = 0;		/* termino afuera (el camino solo rozo la zona) */
 		}
+		if (estacionar) {
+			estacionar = 0;				/* en B sin pieza: espera ahi "pieza disponible" */
+			tarea = TOMAR;
+			ir_paso(P_ESTACIONADO);
+			enviar("\r\nciclo: esclavo en B; espero que el maestro deje la pieza");
+			return 1;
+		}
 		if (tarea == TOMAR) {
 			if (!tomar_aca()) {
 				return falla(rutina_motivo());
@@ -679,6 +691,12 @@ int ciclo_actualizar(void)
 		}
 		ir_paso(P_ESPERA);
 		break;
+
+	case P_ESTACIONADO:			/* esclavo en B: sale al intercambio recien con la pieza disponible */
+		if (!pieza_permite()) {
+			break;
+		}
+		return siguiente_recorrido();
 
 	case P_CAJA:				/* sin caja en el punto: la vuelve a buscar (desde el mot homing) */
 		if ((uint32_t)(ms - paso_ms) < CAJA_REINTENTO_MS) {
@@ -850,6 +868,11 @@ const char *ciclo_arrancar(void)
 	}
 	prueba = 0;
 	tarea = ciclo_pieza ? DEJAR : TOMAR;
+	/* Esclavo sin pieza: despues del homing va a B a esperar, fuera del camino del maestro. */
+	estacionar = (cfg.rol == 2 && !ciclo_pieza);
+	if (estacionar) {
+		tarea = DEJAR;					/* el recorrido a B se planea como el de dejar */
+	}
 	can_yo.interlock = 0;
 	can_yo.sync = 0;
 	return empezar();
@@ -1016,6 +1039,7 @@ void cmd_ciclo(int argc, const char *const *argv)
 		}
 		if (error == NULL) {
 			prueba = 1;
+			estacionar = 0;
 			tarea = (argv[1][0] == 't') ? TOMAR : DEJAR;
 			error = empezar();
 		}
