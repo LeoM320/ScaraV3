@@ -1,0 +1,1390 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <inttypes.h>
+#include "freertos/FreeRTOSConfig_arch.h"
+#include "hal/uart_types.h"
+#include "sdkconfig.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_chip_info.h"
+#include "esp_flash.h"
+#include "esp_system.h"
+#include "esp_log.h"
+#include "driver/gpio.h"
+#include "driver/uart.h"
+#include "driver/gptimer.h"
+
+#include "esp_mac.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif_net_stack.h"
+#include "esp_netif.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include "lwip/inet.h"
+#include "lwip/netdb.h"
+#include "lwip/sockets.h"
+#include "lwip/err.h"
+#include "lwip/sys.h"
+
+
+/* typedef -------------------------------------------------------------------*/
+typedef struct{
+	uint8_t type;
+	uint8_t *buf;
+	char *cmdBuf;
+	uint16_t iw;
+	uint16_t ir;
+	uint8_t header;
+	uint8_t timeOut;
+	uint16_t rxSizeBuf;
+	uint16_t rxSizeCmdBuf;
+} _sRx;
+
+typedef struct{
+	uint8_t type;
+	char *buf;
+	uint16_t iw;
+	uint16_t ir;
+	uint16_t txSizeBuf;
+} _sTx;
+
+typedef enum{
+	STATEWIFI_IDLE,
+	STATEWIFI_CONNECTING,
+	STATEWIFI_CONNECTED,
+	STATEWIFI_DISCONNECTED,
+} _eStateWifi;
+
+typedef enum{
+	STATETCP_CLIENT_CONNECTING,
+	STATETCP_CLIENT_CONNECTED,
+	STATETCP_CLIENT_DISCONNECTED,
+} _eStateTCPClient;
+
+typedef struct{
+	uint8_t src;
+	uint16_t iWriteData;
+} _sQueueDataRxTx;
+
+typedef struct{
+	const char *cmd;
+	int cmdLength;
+	int (*doCmd)(void *parameters, char *respStr);
+} _sCMD;
+
+/* END typedef ---------------------------------------------------------------*/
+
+/* define --------------------------------------------------------------------*/
+#define GPIO_LED		2
+
+//WIFI
+/* STA Configuration */
+#define EXAMPLE_ESP_WIFI_STA_SSID           ""
+#define EXAMPLE_ESP_WIFI_STA_PASSWD         ""
+#define EXAMPLE_ESP_MAXIMUM_RETRY           10
+
+/* AP Configuration */
+#define EXAMPLE_ESP_WIFI_AP_SSID            "SEU0"	//4 Characters
+#define EXAMPLE_ESP_WIFI_AP_PASSWD          "SSID1234"
+#define EXAMPLE_ESP_WIFI_CHANNEL            2
+#define EXAMPLE_MAX_STA_CONN                1
+
+#define WIFI_CONNECTED_BIT 					BIT0
+#define WIFI_DISCONNECTED_BIT				BIT1
+#define TCP_CLIENT_CONNECT_TO_SERVER		BIT2
+#define TCP_CLIENT_CONNECTED				BIT3
+#define TCP_CLIENT_DISCONNECTED				BIT4
+#define TCP_CLIENT_ERROR					BIT5
+
+#define SERVER_ADDRESS                		"0.0.0.0" //To this address
+#define PORT                        		"30000"
+#define KEEPALIVE_IDLE              		5
+#define KEEPALIVE_INTERVAL          		5
+#define KEEPALIVE_COUNT             		5
+
+#define TCP_CLIENT_CONNECT_ADDRESS			""
+#define TCP_CLIENT_CONNECT_PORT				""
+
+#define INVALID_SOCK 						(-1)
+//#define CONFIG_LWIP_MAX_SOCKETS 			2
+
+#define SRC_DATA_UART						0
+#define SRC_DATA_TCP_SERVER					1
+#define SRC_DATA_TCP_CLIENT					2
+#define SRC_DATA_TEMP						3
+//END WIFI
+
+#define TXD_PIN 	(GPIO_NUM_1)
+#define RXD_PIN 	(GPIO_NUM_3)
+
+#define RX_BUF_SIZE 					256
+
+#define RXBUFCMDSIZE					128
+#define RXBUFDATASIZE					256
+#define TXBUFDATASIZE					256
+
+/* END define ----------------------------------------------------------------*/
+
+/* Tasks Function prototypes -------------------------------------------------*/
+static void decodeCMD(void *parameter);
+void blink_led(void *parameter);
+static void tx_task(void *parameters);
+//WIFI
+static void handleStateWifi(void *parameters);
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data);
+static void tcp_server_task(void *pvParameters);
+static void tcp_client_task(void *pvParameters);
+//END WIFI
+
+/* END Tasks Function prototypes ---------------------------------------------*/
+
+/* Function prototypes -------------------------------------------------------*/
+static void configure_hw();
+
+//WIFI
+esp_netif_t *wifi_init_softap(void);
+esp_netif_t *wifi_init_sta(void);
+static void log_socket_error(const char *tag, const int sock, const int err, const char *message);
+static inline char* get_clients_address(struct sockaddr_storage *source_addr);
+static int try_receive(const char *tag, const int sock, char * data, size_t max_len);
+static int socket_send(const char *tag, const int sock, const char * data, const size_t len);
+//END WIFI
+
+void WriteBufToTx(_sTx *tx, uint8_t *buf, int length, uint8_t addToQueueTx);
+void WriteStrToTx(_sTx *tx, const char *str, uint8_t addToQueueTx);
+void WriteStrToTx(_sTx *tx, const char *str, uint8_t addToQueueTx);
+
+static inline void AddToTxQueue(_sTx *tx);
+
+int WIFIST(void *parameter, char *respStr);
+int WIFICONNECT(void *parameter, char *respStr);
+int TCPCLIENT(void *parameter, char *respStr);
+int LEDBLINK(void *parameter, char *respStr);
+int HELP(void *parameter, char *respStr);
+
+
+/* END Function prototypes ---------------------------------------------------*/
+
+/* Global variables ----------------------------------------------------------*/
+const char cmdWIFIST[] = "WIFIST?";
+const char cmdWIFI[] = "WIFI ";
+const char cmdTCP[] = "TCP ";
+const char cmdLED[] = "LED ";
+const char cmdHELP[] = "?";
+
+const char itemToFind1[] = "%d%c%c";
+const char itemToFind2[] = "%16s %6s%c%c";
+const char itemToFind3[] = "%32[^\"]%*c %64s%c%c";
+const char itemToFind4[] = "%32s %64s%c%c";
+
+_sCMD CMDs[] = {
+				{.cmd = cmdWIFIST, .cmdLength = 7, .doCmd = WIFIST},
+				{.cmd = cmdWIFI, .cmdLength = 5, .doCmd = WIFICONNECT},
+				{.cmd = cmdTCP, .cmdLength = 4, .doCmd = TCPCLIENT},
+				{.cmd = cmdLED, .cmdLength = 4, .doCmd = LEDBLINK},
+				{.cmd = cmdHELP, .cmdLength = 1, .doCmd = HELP},
+				{.cmd = NULL, .cmdLength = 0, .doCmd = NULL},
+};
+
+
+static int s_led_state, tmoLedBlink;
+
+//WIFI
+_eStateWifi lastStateWifi;
+_eStateTCPClient lastStateTCPClient;
+
+char wifiStaSSID[32];
+char wifiStaPassword[64];
+
+char wifiStaServerIP[16];
+char wifiStaServerPort[6];
+
+char localIP[16];
+
+static int s_retry_num = 0;
+
+static EventGroupHandle_t s_wifi_event_group;
+
+esp_netif_t *esp_netif_ap = NULL;
+esp_netif_t *esp_netif_sta = NULL;
+
+static int clientServerSock;
+static int listen_sock;
+
+static int clientSock;
+
+TaskHandle_t taskTcpClient;
+//END WIFI
+
+QueueHandle_t uart0_queue;
+QueueHandle_t dataOnRx;
+QueueHandle_t dataOnTx;
+
+uint8_t RX0BUF[RXBUFDATASIZE];
+char TX0BUF[TXBUFDATASIZE];
+char RX0CMDBUF[RXBUFCMDSIZE];
+uint8_t RXTCPBUF[RXBUFDATASIZE];
+char TXTCP[TXBUFDATASIZE];
+char RXTCPCMDBUF[RXBUFCMDSIZE];
+uint8_t RXTCPClientBUF[RXBUFDATASIZE];
+char TXTCPClient[TXBUFDATASIZE];
+char RXTCPClientCMDBUF[RXBUFCMDSIZE];
+_sRx rx0, rxTCP, rxTCPClient;
+_sTx tx0, txTCP, txTCPClient;
+
+char auxStr[48];
+char aRespStr[256];
+
+gptimer_handle_t gptimer = NULL;
+gptimer_event_callbacks_t cbs;
+
+
+/* END Global variables ------------------------------------------------------*/
+
+/* ISR user code -------------------------------------------------------------*/
+static bool IRAM_ATTR timer0_isr_callback(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata, void *user_data)
+{
+	_sRx *aux = (_sRx *)user_data;
+
+    BaseType_t high_task_awoken = pdFALSE;
+
+    if(aux->header){
+    	if(aux->timeOut != 0){
+    		aux->timeOut--;
+    		if(!aux->timeOut)
+    			aux->header = 0;
+    	}
+    }
+
+    return high_task_awoken == pdTRUE; // return whether a task switch is needed
+}
+
+
+/* END ISR user code ---------------------------------------------------------*/
+
+/* Task Function prototypes user code -----------------------------------------*/
+void blink_led(void *parameter)
+{
+	int *timeOut = (int *)parameter;
+
+	while(1){
+		s_led_state = !s_led_state;
+
+		gpio_set_level(GPIO_LED, s_led_state);
+		
+	    vTaskDelay(*timeOut/portTICK_PERIOD_MS);
+	}
+
+}
+
+static void decodeCMD(void *parameter)
+{
+	_sRx *auxRx;
+	_sTx *auxTx;
+	_sQueueDataRxTx auxQueue;
+	int j;
+
+	while(1){
+		xQueueReceive(dataOnRx, &auxQueue, portMAX_DELAY);
+
+		switch (auxQueue.src) {
+			case SRC_DATA_UART:
+				auxRx = &rx0;
+				auxTx = &tx0;
+				break;
+			case SRC_DATA_TCP_SERVER:
+				auxRx = &rxTCP;
+				auxTx = &txTCP;
+				break;
+			case SRC_DATA_TCP_CLIENT:
+				WriteStrToTx(&tx0, "FROM TCP\r\n", 1);
+				auxRx = &rxTCPClient;
+				auxTx = &txTCPClient;
+				break;
+			default:
+				auxRx = NULL;
+				break;
+		}
+		if(auxRx == NULL)
+			continue;
+
+		while(auxRx->ir != auxQueue.iWriteData){
+			if(auxRx->header == 0)
+				auxRx->timeOut = 20;
+			auxRx->cmdBuf[auxRx->header++] = auxRx->buf[auxRx->ir];
+			if(auxRx->buf[auxRx->ir] == '\n'){
+				auxRx->cmdBuf[auxRx->header] = '\0';
+				auxRx->header = 0;
+
+				if(auxRx->cmdBuf[0] != '\r'){
+					strcpy(aRespStr, "ERROR CMD NOT FOUND\r\n");
+
+					j = 0;
+					while(CMDs[j].cmd != NULL){
+						if(strncmp(CMDs[j].cmd, auxRx->cmdBuf, CMDs[j].cmdLength) == 0){
+							aRespStr[0] = '\0';
+							if(CMDs[j].doCmd != NULL){
+								if(CMDs[j].doCmd(&auxRx->cmdBuf[CMDs[j].cmdLength], aRespStr) == 1)
+									strcat(aRespStr, "OK\r\n");
+								else
+									strcat(aRespStr, "ERROR\r\n");
+							}
+							else
+								strcat(aRespStr, "OK\r\n");
+							break;
+						}
+						j++;
+					}
+
+					if(aRespStr[0]!='\0' && auxQueue.src!=SRC_DATA_TCP_CLIENT)
+						WriteStrToTx(auxTx, aRespStr, 0);
+				}
+			}
+
+			if(auxRx->header == auxRx->rxSizeCmdBuf)
+				auxRx->header = 0;
+
+			auxRx->ir++;
+			if(auxRx->ir == auxRx->rxSizeBuf)
+				auxRx->ir = 0;
+		}
+
+		if(auxTx->iw != auxTx->ir){
+			AddToTxQueue(auxTx);
+		}
+	}
+
+}
+
+
+static void tx_task(void *parameters)
+{
+	int l, ret;
+	_sQueueDataRxTx auxQueue;
+
+    while (1) {
+    	xQueueReceive(dataOnTx, &auxQueue, portMAX_DELAY);
+
+    	switch (auxQueue.src) {
+    		case SRC_DATA_UART:
+		    	if(auxQueue.iWriteData > tx0.ir)
+		    		l = auxQueue.iWriteData - tx0.ir;
+		    	else
+		    		l = tx0.txSizeBuf - tx0.ir;
+
+		    	ret = uart_write_bytes(UART_NUM_0, &tx0.buf[tx0.ir], l);
+
+		    	tx0.ir += l;
+		    	if(tx0.ir >= tx0.txSizeBuf)
+		    		tx0.ir -= tx0.txSizeBuf;
+
+		    	if(tx0.ir != auxQueue.iWriteData){
+		    		xQueueSend(dataOnTx, &auxQueue, pdMS_TO_TICKS(5));
+		    		vTaskDelay(pdMS_TO_TICKS(5));
+		    	}
+				break;
+			case SRC_DATA_TCP_SERVER:
+				if(clientServerSock==INVALID_SOCK || listen_sock==INVALID_SOCK){
+					txTCP.ir = auxQueue.iWriteData;
+					break;
+				}
+
+		    	if(auxQueue.iWriteData > txTCP.ir)
+		    		l = auxQueue.iWriteData - txTCP.ir;
+		    	else
+		    		l = txTCP.txSizeBuf - txTCP.ir;
+
+		    	ret = socket_send("", clientServerSock, &txTCP.buf[txTCP.ir], l);
+				if(ret > 0){
+			    	txTCP.ir += l;
+			    	if(txTCP.ir >= txTCP.txSizeBuf)
+			    		txTCP.ir -= txTCP.txSizeBuf;
+
+			    	if(txTCP.ir != auxQueue.iWriteData){
+			    		xQueueSend(dataOnTx, &auxQueue, pdMS_TO_TICKS(5));
+			    		vTaskDelay(pdMS_TO_TICKS(5));
+			    	}
+				}
+				else{
+					txTCP.ir = auxQueue.iWriteData;
+           			ESP_LOGI("", "[sock=%d]: socket_send() returned %d -> closing the socket", clientServerSock, l);
+           			close(clientServerSock);
+           			clientServerSock = INVALID_SOCK;
+				}
+				break;
+			case SRC_DATA_TCP_CLIENT:
+				if(clientSock == INVALID_SOCK){
+					txTCPClient.ir = auxQueue.iWriteData;
+					break;
+				}
+
+		    	if(auxQueue.iWriteData > txTCPClient.ir)
+		    		l = auxQueue.iWriteData - txTCPClient.ir;
+		    	else
+		    		l = txTCPClient.txSizeBuf - txTCPClient.ir;
+
+		    	ret = socket_send("", clientSock, &txTCPClient.buf[txTCPClient.ir], l);
+				if(ret > 0){
+			    	txTCPClient.ir += l;
+			    	if(txTCPClient.ir >= txTCPClient.txSizeBuf)
+			    		txTCPClient.ir -= txTCPClient.txSizeBuf;
+
+			    	if(txTCPClient.ir != auxQueue.iWriteData){
+			    		xQueueSend(dataOnTx, &auxQueue, pdMS_TO_TICKS(5));
+			    		vTaskDelay(pdMS_TO_TICKS(5));
+			    	}
+				}
+				else{
+					txTCPClient.ir = auxQueue.iWriteData;
+           			ESP_LOGI("", "[sock=%d]: socket_send() returned %d -> closing the socket", clientServerSock, l);
+           			close(clientSock);
+           			clientSock = INVALID_SOCK;
+				}
+				break;
+			default:
+				break;
+		}
+    }
+}
+
+
+
+//WIFI
+static void handleStateWifi(void *parameters){
+	EventBits_t bits;
+
+	while(1){
+		bits = WIFI_CONNECTED_BIT | WIFI_DISCONNECTED_BIT | TCP_CLIENT_CONNECTED | TCP_CLIENT_DISCONNECTED | TCP_CLIENT_ERROR;
+		bits = xEventGroupWaitBits(s_wifi_event_group, bits, pdTRUE,
+		                           pdFALSE, portMAX_DELAY);
+
+
+		if(bits & WIFI_CONNECTED_BIT){
+		    /* Set sta as the default interface */
+		    esp_netif_set_default_netif(esp_netif_sta);
+
+	        WriteStrToTx(&tx0, "WIFI GOT IP: ", 0);
+	        WriteStrToTx(&tx0, localIP, 1);
+
+	        lastStateWifi = STATEWIFI_CONNECTED;
+
+	        if(wifiStaServerIP[0] != '\0'){
+        		if(clientSock != INVALID_SOCK){
+        			close(clientSock);
+        		}
+        			
+				lastStateTCPClient = STATETCP_CLIENT_CONNECTING;
+        		xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_CONNECT_TO_SERVER);
+	        }
+		}
+		if(bits & WIFI_DISCONNECTED_BIT){
+	        lastStateWifi = STATEWIFI_DISCONNECTED;
+
+			WriteStrToTx(&tx0, "WIFI DICONNECTED\r\n", 1);
+	        localIP[0] = '\0';
+			
+			clientSock = INVALID_SOCK;
+	        lastStateTCPClient = STATETCP_CLIENT_DISCONNECTED;
+		}
+
+		if(bits & TCP_CLIENT_CONNECTED){
+			WriteStrToTx(&tx0, "TCP CLIENT CONNECTED\r\n", 1);
+			lastStateTCPClient = STATETCP_CLIENT_CONNECTED;
+		}
+
+		if(bits & TCP_CLIENT_DISCONNECTED){
+			clientSock = INVALID_SOCK;
+			lastStateTCPClient = STATETCP_CLIENT_DISCONNECTED;
+			WriteStrToTx(&tx0, "TCP CLIENT DISCONNECTED\r\n", 1);
+		}
+
+		if(bits & TCP_CLIENT_ERROR){
+			clientSock = INVALID_SOCK;
+			lastStateTCPClient = STATETCP_CLIENT_DISCONNECTED;
+
+			if(errno != 0){
+				WriteStrToTx(&tx0, "TCP CLIENT ERROR ", 0);
+				WriteStrToTx(&tx0, strerror(errno), 0);
+			}
+			else
+				WriteStrToTx(&tx0, "TCP CLIENT ERROR", 0);
+			WriteStrToTx(&tx0, "\r\n", 1);
+
+		}
+	}
+}
+
+
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data)
+{
+	wifi_event_ap_staconnected_t *apStaEvent;
+	wifi_event_ap_stadisconnected_t *apStaEventD;
+	wifi_event_sta_disconnected_t *staEventD;
+	ip_event_got_ip_t *ipEvent;
+
+	if(event_base == WIFI_EVENT){
+		switch (event_id){
+		case WIFI_EVENT_STA_START:
+		    WriteStrToTx(&tx0, "WIFI CONNECTING\n", 1);
+		    break;
+	    case WIFI_EVENT_STA_CONNECTED:
+	    	WriteStrToTx(&tx0, "WIFI CONNECTED SSID\n", 1);
+	        break;
+	    case WIFI_EVENT_STA_DISCONNECTED:
+	    	staEventD = (wifi_event_sta_disconnected_t *) event_data;
+	    	sprintf(auxStr, "WIFI STA DICONNETED REASON: %d\n", staEventD->reason);
+	    	WriteStrToTx(&tx0, auxStr, 1);
+	    	if(s_retry_num < EXAMPLE_ESP_MAXIMUM_RETRY){
+    			lastStateWifi = STATEWIFI_CONNECTING;
+    			esp_wifi_connect();
+    			s_retry_num++;
+	    	}
+	    	else{
+	    		xEventGroupSetBits(s_wifi_event_group, WIFI_DISCONNECTED_BIT);
+				WriteStrToTx(&tx0, "WIFI STA SSID NOT FOUND\n", 1);
+			}
+	        break;
+	    case WIFI_EVENT_AP_STACONNECTED:
+	        apStaEvent = (wifi_event_ap_staconnected_t *) event_data;
+	        WriteStrToTx(&tx0, "STATION CONNECTED MAC: ", 0);
+	        sprintf(auxStr, "%02x:%02x:%02x:%02x:%02x:%02x", apStaEvent->mac[0], apStaEvent->mac[1], apStaEvent->mac[2],
+	        												 apStaEvent->mac[3], apStaEvent->mac[4], apStaEvent->mac[5]);
+ 	        WriteStrToTx(&tx0, auxStr, 1);
+	    	break;
+	    case WIFI_EVENT_AP_STADISCONNECTED:
+    		apStaEventD = (wifi_event_ap_stadisconnected_t *) event_data;
+	        WriteStrToTx(&tx0, "STATION DISCONNECTED MAC: ", 0);
+	        sprintf(auxStr, "%02x:%02x:%02x:%02x:%02x:%02x", apStaEventD->mac[0], apStaEventD->mac[1], apStaEventD->mac[2],
+	        												 apStaEventD->mac[3], apStaEventD->mac[4], apStaEventD->mac[5]);
+ 	        WriteStrToTx(&tx0, auxStr, 1);
+	    	break;
+	    default:
+	        break;
+	    }
+	}
+	if(event_base == IP_EVENT){
+		switch(event_id){
+	    case IP_EVENT_STA_GOT_IP:
+	        ipEvent = (ip_event_got_ip_t *) event_data;
+	        sprintf(localIP, "%d.%d.%d.%d", esp_ip4_addr_get_byte(&ipEvent->ip_info.ip, 0), esp_ip4_addr_get_byte(&ipEvent->ip_info.ip, 1),
+	        		                        esp_ip4_addr_get_byte(&ipEvent->ip_info.ip, 2), esp_ip4_addr_get_byte(&ipEvent->ip_info.ip, 3));
+	        s_retry_num = 0;
+	        xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+	        break;
+		}
+	}
+}
+
+static void tcp_server_task(void *pvParameters)
+{
+    static char rx_buffer[256];
+    static const char *TAG = "nonblocking-socket-server";
+    struct addrinfo hints = { .ai_socktype = SOCK_STREAM };
+    struct addrinfo *address_info;
+
+    listen_sock = INVALID_SOCK;
+    clientServerSock = INVALID_SOCK;
+
+    int res = getaddrinfo(SERVER_ADDRESS, PORT, &hints, &address_info);
+    if (res != 0 || address_info == NULL) {
+        ESP_LOGE(TAG, "couldn't get hostname for `%s` "
+                      "getaddrinfo() returns %d, addrinfo=%p", SERVER_ADDRESS, res, address_info);
+        goto error;
+    }
+
+    // Creating a listener socket
+    listen_sock = socket(address_info->ai_family, address_info->ai_socktype, address_info->ai_protocol);
+
+    if (listen_sock < 0) {
+        log_socket_error(TAG, listen_sock, errno, "Unable to create socket");
+        goto error;
+    }
+
+    // Marking the socket as non-blocking
+    int flags = fcntl(listen_sock, F_GETFL);
+    if (fcntl(listen_sock, F_SETFL, flags | O_NONBLOCK) == -1) {
+        log_socket_error(TAG, listen_sock, errno, "Unable to set socket non blocking");
+        goto error;
+    }
+
+    // Binding socket to the given address
+    int err = bind(listen_sock, address_info->ai_addr, address_info->ai_addrlen);
+    if (err != 0) {
+        log_socket_error(TAG, listen_sock, errno, "Socket unable to bind");
+        goto error;
+    }
+
+    // Set queue (backlog) of pending connections to one (can be more)
+    err = listen(listen_sock, 1);
+    if (err != 0) {
+        log_socket_error(TAG, listen_sock, errno, "Error occurred during listen");
+        goto error;
+    }
+    ESP_LOGI(TAG, "SOCKET READY ON %s:%s", SERVER_ADDRESS, PORT);
+
+    // Main loop for accepting new connections and serving all connected clients
+    while (1) {
+        struct sockaddr_storage source_addr; // Large enough for both IPv4 or IPv6
+        socklen_t addr_len = sizeof(source_addr);
+
+        if(clientServerSock == INVALID_SOCK){
+        	clientServerSock = accept(listen_sock, (struct sockaddr *)&source_addr, &addr_len);
+            if (clientServerSock < 0) {
+                if (errno == EWOULDBLOCK) { // The listener socket did not accepts any connection
+                                            // continue to serve open connections and try to accept again upon the next iteration
+                    ESP_LOGV(TAG, "No pending connections...");
+                }
+                else {
+                    log_socket_error(TAG, listen_sock, errno, "Error when accepting connection");
+                    goto error;
+                }
+            }
+            else{
+                // We have a new client connected -> print it's address
+                ESP_LOGI(TAG, "[sock=%d]: Connection accepted from IP:%s", clientServerSock, get_clients_address(&source_addr));
+
+                // ...and set the client's socket non-blocking
+                flags = fcntl(clientServerSock, F_GETFL);
+                if (fcntl(clientServerSock, F_SETFL, flags | O_NONBLOCK) == -1) {
+                    log_socket_error(TAG, clientServerSock, errno, "Unable to set socket non blocking");
+                    goto error;
+                }
+                ESP_LOGI(TAG, "[sock=%d]: Socket marked as non blocking", clientServerSock);
+            }
+        }
+        else{
+            // This is an open socket -> try to serve it
+            int len = try_receive(TAG, clientServerSock, rx_buffer, sizeof(rx_buffer));
+            _sQueueDataRxTx auxQueue;
+
+            if (len < 0) {
+                // Error occurred within this client's socket -> close and mark invalid
+                ESP_LOGI(TAG, "[sock=%d]: try_receive() returned %d -> closing the socket", clientServerSock, len);
+                close(clientServerSock);
+                clientServerSock = INVALID_SOCK;
+            }
+            else{
+            	if (len > 0) {
+            		for(int i=0; i<len; i++){
+            			rxTCP.buf[rxTCP.iw++] = rx_buffer[i];
+            			if(rxTCP.iw == rxTCP.rxSizeBuf)
+            				rxTCP.iw = 0;
+            		}
+
+           		    auxQueue.src = SRC_DATA_TCP_SERVER;
+           		    auxQueue.iWriteData = rxTCP.iw;
+           		    xQueueSend(dataOnRx, &auxQueue, pdMS_TO_TICKS(10));
+            	}
+            }
+        // Yield to other tasks
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    error:
+    if (listen_sock != INVALID_SOCK)
+        close(listen_sock);
+
+    if(clientServerSock != INVALID_SOCK)
+    	close(clientServerSock);
+
+    free(address_info);
+    vTaskDelete(NULL);
+
+}
+
+
+static void tcp_client_task(void *pvParameters)
+{
+    static char rx_buffer[256];
+    int len;
+    _sQueueDataRxTx auxQueue;
+
+
+    struct addrinfo hints = { .ai_socktype = SOCK_STREAM };
+    struct addrinfo *address_info;
+
+    clientSock = INVALID_SOCK;
+
+    while(1){
+waitNewConnection:
+		if (clientSock != INVALID_SOCK)
+			close(clientSock);
+
+    	xEventGroupWaitBits(s_wifi_event_group, TCP_CLIENT_CONNECT_TO_SERVER, pdTRUE, pdFALSE, portMAX_DELAY);
+		xEventGroupClearBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+
+        int res = getaddrinfo(wifiStaServerIP, wifiStaServerPort, &hints, &address_info);
+        if (res != 0 || address_info == NULL){
+        	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+        	goto waitNewConnection;
+        }
+
+        // Creating client's socket
+        clientSock = socket(address_info->ai_family, address_info->ai_socktype, address_info->ai_protocol);
+        if (clientSock < 0) {
+        	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+        	goto waitNewConnection;
+        }
+
+        // Marking the socket as non-blocking
+        int flags = fcntl(clientSock, F_GETFL);
+        if (fcntl(clientSock, F_SETFL, flags | O_NONBLOCK) == -1) {
+        	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+        	goto waitNewConnection;
+        }
+
+        if (connect(clientSock, address_info->ai_addr, address_info->ai_addrlen) != 0) {
+            if (errno == EINPROGRESS) {
+            	lastStateTCPClient = STATETCP_CLIENT_CONNECTING;
+
+                fd_set fdset;
+                memset(&fdset, 0, sizeof(fdset));
+                FD_SET(clientSock, &fdset);
+
+                // Connection in progress -> have to wait until the connecting socket is marked as writable, i.e. connection completes
+                res = select(clientSock+1, NULL, &fdset, NULL, NULL);
+                if (res < 0) {
+                	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+                	goto waitNewConnection;
+                }
+                else{
+                	if (res == 0) {
+                    	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+                    	goto waitNewConnection;
+                	}
+
+                	int sockerr;
+                	socklen_t len = (socklen_t)sizeof(int);
+                	if (getsockopt(clientSock, SOL_SOCKET, SO_ERROR, (void*)(&sockerr), &len) < 0) {
+                    	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+                    	goto waitNewConnection;
+                	}
+                	if (sockerr) {
+                    	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+                    	goto waitNewConnection;
+                	}
+
+                	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_CONNECTED);
+                }
+            }
+            else {
+            	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+            	goto waitNewConnection;
+            }
+        }
+
+        while(1){
+        	if(clientSock == INVALID_SOCK)
+        		break;
+
+            len = recv(clientSock, rx_buffer, sizeof(rx_buffer), 0);
+            if (len < 0) {
+                if (errno == ENOTCONN) {
+               		xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_DISCONNECTED);
+               		break;
+                }
+            	if (errno != EINPROGRESS && errno != EAGAIN && errno != EWOULDBLOCK) {
+                	xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_ERROR);
+                	break;
+                }
+            }
+            else {
+        		for(int i=0; i<len; i++){
+        			rxTCPClient.buf[rxTCPClient.iw++] = rx_buffer[i];
+        			if(rxTCPClient.iw == rxTCPClient.rxSizeBuf)
+        				rxTCPClient.iw = 0;
+        		}
+        		
+        		auxQueue.src = SRC_DATA_TCP_CLIENT;
+       		    auxQueue.iWriteData = rxTCPClient.iw;
+       		    xQueueSend(dataOnRx, &auxQueue, pdMS_TO_TICKS(2));
+        	}
+
+        	vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+}
+
+static void uart_event_task(void *pvParameters)
+{
+    uart_event_t event;
+    size_t len;
+    _sQueueDataRxTx auxQueue;
+
+    while(1) {
+        //Waiting for UART event.
+        if (xQueueReceive(uart0_queue, (void *)&event, portMAX_DELAY)) {
+            len = event.size;
+        	switch (event.type) {
+            case UART_DATA:
+            	if((rx0.rxSizeBuf-rx0.iw) < len){
+            		uart_read_bytes(UART_NUM_0, &rx0.buf[rx0.iw], rx0.rxSizeBuf-rx0.iw, portMAX_DELAY);
+            		len -= (rx0.rxSizeBuf-rx0.iw);
+            		rx0.iw = 0;
+            	}
+        		uart_read_bytes(UART_NUM_0, &rx0.buf[rx0.iw], len, portMAX_DELAY);
+
+            	rx0.iw += len;
+            	if(rx0.iw >= rx0.rxSizeBuf)
+            		rx0.iw -= rx0.rxSizeBuf;
+
+            	auxQueue.src = SRC_DATA_UART;
+            	auxQueue.iWriteData = rx0.iw;
+
+            	xQueueSend(dataOnRx, &auxQueue, pdMS_TO_TICKS(2));
+                break;
+            case UART_FIFO_OVF:
+                break;
+            case UART_BUFFER_FULL:
+                uart_flush_input(UART_NUM_0);
+                xQueueReset(uart0_queue);
+                break;
+            case UART_BREAK:
+                break;
+            case UART_PARITY_ERR:
+                break;
+            case UART_FRAME_ERR:
+                break;
+            case UART_PATTERN_DET:
+                break;
+            default:
+            	printf("uart event type: %d \n", event.type);
+            	break;
+            }
+        }
+    }
+}
+
+
+/* END Task Function prototypes user code -------------------------------------*/
+
+/* Function prototypes user code ----------------------------------------------*/
+static void configure_hw()
+{
+    gpio_reset_pin(GPIO_LED);
+    gpio_set_direction(GPIO_LED, GPIO_MODE_OUTPUT);
+    
+    //USART0
+    uart_config_t uart_config = {
+        .baud_rate = 115200,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+
+    //Install UART driver, and get the queue.
+    uart_driver_install(UART_NUM_0, RX_BUF_SIZE * 2, RX_BUF_SIZE * 2, 10, &uart0_queue, 0);
+    uart_param_config(UART_NUM_0, &uart_config);
+
+    uart_set_pin(UART_NUM_0, TXD_PIN, RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    //.
+    
+    //TIMER 10ms
+    gptimer_config_t timer0_config = {
+        .clk_src = GPTIMER_CLK_SRC_DEFAULT,
+        .direction = GPTIMER_COUNT_UP,
+        .resolution_hz = 1000000, // 1MHz, 1 tick=1us
+    };
+    ESP_ERROR_CHECK(gptimer_new_timer(&timer0_config, &gptimer));
+
+    gptimer_alarm_config_t alarm_config1 = {
+    	.reload_count = 0,
+        .alarm_count = 0.01*1000000, // period = 10ms
+		.flags.auto_reload_on_alarm = 1,
+    };
+
+    ESP_ERROR_CHECK(gptimer_set_alarm_action(gptimer, &alarm_config1));
+
+    cbs.on_alarm = timer0_isr_callback;
+
+    ESP_ERROR_CHECK(gptimer_register_event_callbacks(gptimer, &cbs, &rx0));
+
+    ESP_ERROR_CHECK(gptimer_enable(gptimer));
+    ESP_ERROR_CHECK(gptimer_start(gptimer));
+    //.
+    
+}
+
+void WriteBufToTx(_sTx *tx, uint8_t *buf, int length, uint8_t addToQueueTx){
+
+	for(int i=0; i<length; i++){
+		tx->buf[tx->iw++] = buf[i];
+		if(tx->iw == tx->txSizeBuf)
+			tx->iw = 0;
+	}
+
+	if(addToQueueTx)
+		AddToTxQueue(tx);
+}
+
+void WriteByteToTx(_sTx *tx, uint8_t value){
+	tx->buf[tx->iw++] = value;
+	if(tx->iw == tx->txSizeBuf)
+		tx->iw = 0;
+}
+
+void WriteStrToTx(_sTx *tx, const char *str, uint8_t addToQueueTx){
+	for(int i=0; str[i]; i++){
+		tx->buf[tx->iw++] = str[i];
+		if(tx->iw == tx->txSizeBuf)
+			tx->iw = 0;
+	}
+
+	if(addToQueueTx)
+		AddToTxQueue(tx);
+}
+
+
+static inline void AddToTxQueue(_sTx *tx){
+	_sQueueDataRxTx aQueue;
+
+	aQueue.src = tx->type;
+	aQueue.iWriteData = tx->iw;
+	xQueueSend(dataOnTx, &aQueue, pdMS_TO_TICKS(2));
+}
+
+//WIFI
+esp_netif_t *wifi_init_softap(void)
+{
+	char ssidName[32];
+    esp_netif_t *esp_netif_ap = esp_netif_create_default_wifi_ap();
+
+//    char* ip= "192.168.5.241";
+//    char* gateway = "192.168.5.1";
+//    char* netmask = "255.255.255.0";
+//    esp_netif_ip_info_t info_t;
+//    memset(&info_t, 0, sizeof(esp_netif_ip_info_t));
+//
+//    ESP_ERROR_CHECK(esp_netif_dhcps_stop(esp_netif_ap));
+//    info_t.ip.addr = esp_ip4addr_aton((const char *)ip);
+//    info_t.netmask.addr = esp_ip4addr_aton((const char *)netmask);
+//    info_t.gw.addr = esp_ip4addr_aton((const char *)gateway);
+//    esp_netif_set_ip_info(esp_netif_ap, &info_t);
+//    ESP_ERROR_CHECK(esp_netif_dhcps_start(esp_netif_ap));
+
+	uint8_t macAP[8];
+	esp_wifi_get_mac(WIFI_IF_AP, macAP);
+	printf("%02X:%02X:%02X:%02X:%02X:%02X\n", macAP[0], macAP[1], macAP[2], macAP[3], macAP[4], macAP[5]);
+	strncpy(ssidName, EXAMPLE_ESP_WIFI_AP_SSID, 4);
+	ssidName[4] = '_'; 
+	sprintf(&ssidName[5],"%02X%02X%02X%02X", macAP[2], macAP[3], macAP[4], macAP[5]);
+	printf("%s\n", ssidName);
+
+    wifi_config_t wifi_ap_config = {
+        .ap = {
+            //.ssid = EXAMPLE_ESP_WIFI_AP_SSID,
+            .ssid_len = strlen(ssidName),
+            .channel = EXAMPLE_ESP_WIFI_CHANNEL,
+            .password = EXAMPLE_ESP_WIFI_AP_PASSWD,
+            .max_connection = EXAMPLE_MAX_STA_CONN,
+            .authmode = WIFI_AUTH_WPA2_PSK,
+            .pmf_cfg = {
+                .required = false,
+            },
+        },
+    };
+    
+    memcpy(wifi_ap_config.ap.ssid, ssidName, 32);
+
+    if (strlen(EXAMPLE_ESP_WIFI_AP_PASSWD) == 0) {
+        wifi_ap_config.ap.authmode = WIFI_AUTH_OPEN;
+    }
+
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_ap_config));
+
+    return esp_netif_ap;
+}
+
+/* Initialize wifi station */
+esp_netif_t *wifi_init_sta(void)
+{
+	esp_netif_t *esp_netif_staA;
+
+	if(esp_netif_sta == NULL)
+		esp_netif_staA = esp_netif_create_default_wifi_sta();
+	else
+		esp_netif_staA = esp_netif_sta;
+
+    wifi_config_t wifi_sta_config = {
+        .sta = {
+            .ssid = EXAMPLE_ESP_WIFI_STA_SSID,
+            .password = EXAMPLE_ESP_WIFI_STA_PASSWD,
+            .scan_method = WIFI_ALL_CHANNEL_SCAN,
+            .failure_retry_cnt = EXAMPLE_ESP_MAXIMUM_RETRY,
+            /* Authmode threshold resets to WPA2 as default if password matches WPA2 standards (pasword len => 8).
+             * If you want to connect the device to deprecated WEP/WPA networks, Please set the threshold value
+             * to WIFI_AUTH_WEP/WIFI_AUTH_WPA_PSK and set the password with length and format matching to
+            * WIFI_AUTH_WEP/WIFI_AUTH_WPA_PSK standards.
+             */
+            .threshold.authmode = WIFI_AUTH_WPA_WPA2_PSK, //WIFI_AUTH_OPEN, //WIFI_AUTH_WPA_WPA2_PSK
+            .sae_pwe_h2e = WPA3_SAE_PWE_BOTH,
+        },
+    };
+
+    memcpy(wifi_sta_config.sta.ssid, wifiStaSSID, 32);
+    memcpy(wifi_sta_config.sta.password, wifiStaPassword, 64);
+
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_sta_config));
+
+    return esp_netif_staA;
+}
+
+static void log_socket_error(const char *tag, const int sock, const int err, const char *message)
+{
+    ESP_LOGE(tag, "[sock=%d]: %s\n"
+                  "error=%d: %s", sock, message, err, strerror(err));
+}
+
+static inline char* get_clients_address(struct sockaddr_storage *source_addr)
+{
+    static char address_str[128];
+    char *res = NULL;
+    // Convert ip address to string
+    if (source_addr->ss_family == PF_INET) {
+        res = inet_ntoa_r(((struct sockaddr_in *)source_addr)->sin_addr, address_str, sizeof(address_str) - 1);
+    }
+//#ifdef CONFIG_LWIP_IPV6
+//    else if (source_addr->ss_family == PF_INET6) {
+//        res = inet6_ntoa_r(((struct sockaddr_in6 *)source_addr)->sin6_addr, address_str, sizeof(address_str) - 1);
+//    }
+//#endif
+    if (!res) {
+        address_str[0] = '\0'; // Returns empty string if conversion didn't succeed
+    }
+    return address_str;
+}
+
+static int try_receive(const char *tag, const int sock, char * data, size_t max_len)
+{
+    int len = recv(sock, data, max_len, 0);
+    if (len < 0) {
+        if (errno == EINPROGRESS || errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;   // Not an error
+        }
+        if (errno == ENOTCONN) {
+            ESP_LOGW(tag, "[sock=%d]: Connection closed", sock);
+            return -2;  // Socket has been disconnected
+        }
+        log_socket_error(tag, sock, errno, "Error occurred during receiving");
+        return -1;
+    }
+
+    return len;
+}
+
+/**
+ * @brief Sends the specified data to the socket. This function blocks until all bytes got sent.
+ *
+ * @param[in] tag Logging tag
+ * @param[in] sock Socket to write data
+ * @param[in] data Data to be written
+ * @param[in] len Length of the data
+ * @return
+ *          >0 : Size the written data
+ *          -1 : Error occurred during socket write operation
+ */
+static int socket_send(const char *tag, const int sock, const char * data, const size_t len)
+{
+    int to_write = len;
+    while (to_write > 0) {
+        int written = send(sock, data + (len - to_write), to_write, 0);
+        if (written < 0 && errno != EINPROGRESS && errno != EAGAIN && errno != EWOULDBLOCK) {
+            log_socket_error(tag, sock, errno, "Error occurred during sending");
+            return -1;
+        }
+        to_write -= written;
+    }
+    return len;
+}
+//END WIFI
+
+
+int WIFIST(void *parameter, char *respStr){
+	char *c = ((char *)parameter);
+
+	if(c[0]!='\r' || c[1]!='\n')
+		return 0;
+
+	if(lastStateWifi == STATEWIFI_CONNECTED)
+		strcpy(respStr,"WIFI CONNECTED - ");
+	else
+		strcpy(respStr,"WIFI DISCONNECTED - ");
+
+	if(lastStateTCPClient == STATETCP_CLIENT_CONNECTED)
+		strcat(respStr, "TCP CLIENT CONNECTED\r\n");
+	else
+		strcat(respStr, "TCP CLIENT DISCONNECTED\r\n");
+
+
+	return 1;
+}
+
+int WIFICONNECT(void *parameter, char *respStr){
+	char *str = (char *)parameter;
+	char strSSID[32];
+	char strPASSWORD[64];
+	char clf, ccr;
+
+	if(str[0] == '\"'){
+		if(sscanf(str, itemToFind3, strSSID, strPASSWORD, &ccr, &clf) != 4)
+			return 0;
+	}
+	else{
+		if(sscanf(str, itemToFind4, strSSID, strPASSWORD, &ccr, &clf) != 4)
+			return 0;
+	}
+
+	if(strSSID[0]=='\0' || strPASSWORD[0]=='\0' || ccr!='\r' || clf!='\n')
+		return 0;
+
+
+	strncpy(wifiStaSSID, strSSID, 32);
+	strncpy(wifiStaPassword, strPASSWORD, 64);
+
+	lastStateWifi = STATEWIFI_DISCONNECTED;
+
+	esp_wifi_disconnect();
+
+    esp_netif_sta = wifi_init_sta();
+
+	lastStateWifi = STATEWIFI_CONNECTING;
+	esp_wifi_connect();
+
+	s_retry_num = 0;
+
+	strcpy(respStr, "WIFI STA SSID: ");
+	strcat(respStr, wifiStaSSID);
+	strcat(respStr, " PASS: ");
+	strcat(respStr, wifiStaPassword);
+	strcat(respStr, "\r\n");
+
+	return 1;
+}
+
+int TCPCLIENT(void *parameter, char *respStr){
+	char *str = (char *)parameter;
+	char strIP[16];
+	char strPORT[6];
+	char ccr, clf;
+
+	if(strlen(str) > 27)
+		return 0;
+
+	if(sscanf(str, itemToFind2, strIP, strPORT, &ccr, &clf) != 4)
+		return 0;
+
+	if(strIP[0]=='\0' || strPORT[0]=='\0' || ccr!='\r' || clf!='\n')
+		return 0;
+
+	strncpy(wifiStaServerIP, strIP, 16);
+	strncpy(wifiStaServerPort, strPORT, 6);
+
+	if(lastStateWifi == STATEWIFI_CONNECTED){
+		if(clientSock != INVALID_SOCK)
+			close(clientSock);
+
+		clientSock = INVALID_SOCK;
+
+		xEventGroupSetBits(s_wifi_event_group, TCP_CLIENT_CONNECT_TO_SERVER);
+	}
+
+	strcpy(respStr, "TCP CLIENT: ");
+	strcat(respStr, wifiStaServerIP);
+	strcat(respStr, " ");
+	strcat(respStr, wifiStaServerPort);
+	strcat(respStr, "\r\n");
+
+	return 1;
+}
+
+int LEDBLINK(void *parameter, char *respStr)
+{
+	char *str = (char *)parameter;
+	int aux;
+	char ccr, clf;
+
+	if(sscanf(str, itemToFind1, &aux, &ccr, &clf) != 3)
+		return 0;
+
+	if(ccr!='\r' || clf!='\n')
+		return 0;
+	
+	if(aux < 100)
+		aux = 100;
+	if(aux > 5000)
+		aux = 5000;
+		
+	tmoLedBlink = aux;
+	
+	return 1;
+}
+
+int HELP(void *parameter, char *respStr)
+{
+	char *c = ((char *)parameter);
+
+	if(c[0]!='\r' || c[1]!='\n')
+		return 0;
+
+	strcpy(respStr, "HELP \r\n");
+	strcat(respStr, "WIFI SSID PASSWORD\r\n");
+	strcat(respStr, "TCP IP PORT\r\n");
+	strcat(respStr, "LED TIME\r\n");
+
+	return 1;
+}
+
+
+/* END Function prototypes user code ------------------------------------------*/
+
+void app_main(void)
+{
+/* User code 0 ---------------------------------------------------------------*/
+	rx0.type = SRC_DATA_UART;
+    rx0.cmdBuf = RX0CMDBUF;
+    rx0.buf = RX0BUF;
+    rx0.ir = 0;
+    rx0.iw = 0;
+    rx0.header = 0;
+    rx0.rxSizeBuf = RXBUFDATASIZE;
+    rx0.rxSizeCmdBuf = RXBUFCMDSIZE;
+
+    tx0.type = SRC_DATA_UART;
+    tx0.buf = TX0BUF;
+    tx0.iw = 0;
+    tx0.ir = 0;
+    tx0.txSizeBuf = TXBUFDATASIZE;
+
+    rxTCP.type = SRC_DATA_TCP_SERVER;
+    rxTCP.cmdBuf = RXTCPCMDBUF;
+    rxTCP.buf = RXTCPBUF;
+    rxTCP.ir = 0;
+    rxTCP.iw = 0;
+    rxTCP.header = 0;
+    rxTCP.rxSizeBuf = RXBUFDATASIZE;
+    rxTCP.rxSizeCmdBuf = RXBUFCMDSIZE;
+
+    txTCP.type = SRC_DATA_TCP_SERVER;
+    txTCP.buf = TXTCP;
+    txTCP.iw = 0;
+    txTCP.ir = 0;
+    txTCP.txSizeBuf = TXBUFDATASIZE;
+
+    rxTCPClient.type = SRC_DATA_TCP_CLIENT;
+    rxTCPClient.cmdBuf = RXTCPClientCMDBUF;
+    rxTCPClient.buf = RXTCPClientBUF;
+    rxTCPClient.ir = 0;
+    rxTCPClient.iw = 0;
+    rxTCPClient.header = 0;
+    rxTCPClient.rxSizeBuf = RXBUFDATASIZE;
+    rxTCPClient.rxSizeCmdBuf = RXBUFCMDSIZE;
+
+    txTCPClient.type = SRC_DATA_TCP_CLIENT;
+    txTCPClient.buf = TXTCPClient;
+    txTCPClient.iw = 0;
+    txTCPClient.ir = 0;
+    txTCPClient.txSizeBuf = TXBUFDATASIZE;
+    
+    memset(wifiStaSSID, 0, sizeof(wifiStaSSID));
+    memset(wifiStaPassword, 0, sizeof(wifiStaPassword));
+    memset(wifiStaServerIP, 0, sizeof(wifiStaServerIP));
+    memset(wifiStaServerPort, 0, sizeof(wifiStaServerPort));
+
+	strncpy(wifiStaSSID, EXAMPLE_ESP_WIFI_STA_SSID, 32);
+	strncpy(wifiStaPassword, EXAMPLE_ESP_WIFI_STA_PASSWD, 64);
+	strncpy(wifiStaServerIP, TCP_CLIENT_CONNECT_ADDRESS, 16);
+	strncpy(wifiStaServerPort, TCP_CLIENT_CONNECT_PORT, 6);
+
+	if(wifiStaSSID[0]=='\0' || wifiStaPassword[0]=='\0')
+		wifiStaSSID[0] = '\0';
+
+	if(wifiStaServerIP[0]=='\0' || wifiStaServerPort[0]=='\0')
+		wifiStaServerIP[0] = '\0';
+		
+	tmoLedBlink = 1000;
+    
+/* END User code 0 -----------------------------------------------------------*/
+
+	
+	configure_hw();
+	
+    dataOnRx = xQueueCreate(20, sizeof(_sQueueDataRxTx));
+    dataOnTx = xQueueCreate(20, sizeof(_sQueueDataRxTx));
+
+	//Initialize NVS
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+	
+    //WIFI
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+  	
+  	s_wifi_event_group = xEventGroupCreate();
+
+    /* Register Event handler */
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
+                    ESP_EVENT_ANY_ID,
+                    &wifi_event_handler,
+                    NULL,
+                    NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
+                    IP_EVENT_STA_GOT_IP,
+                    &wifi_event_handler,
+                    NULL,
+                    NULL));
+
+    /*Initialize WiFi */
+    lastStateWifi = STATEWIFI_IDLE;
+    lastStateTCPClient = STATETCP_CLIENT_DISCONNECTED;
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+
+    /* Initialize AP */
+    esp_netif_ap = wifi_init_softap();
+
+    /* Initialize STA */
+    lastStateWifi = STATEWIFI_IDLE;
+
+    esp_netif_sta = wifi_init_sta();
+
+    /* Start WiFi */
+    ESP_ERROR_CHECK(esp_wifi_start());
+    //END WIFI
+
+	
+	xTaskCreate(blink_led, "BLINKLED", configMINIMAL_STACK_SIZE, &tmoLedBlink, tskIDLE_PRIORITY + 1, NULL);
+	xTaskCreate(uart_event_task, "UART_EVENT", 2048, NULL, configMAX_PRIORITIES - 1, NULL);
+    xTaskCreate(tx_task, "UART_TX", 2048, NULL, tskIDLE_PRIORITY + 1, NULL);
+    xTaskCreate(decodeCMD, "DECODE CMD", 2048, NULL, configMAX_PRIORITIES - 2, NULL);
+    xTaskCreate(handleStateWifi, "WIFI HANDLE", configMINIMAL_STACK_SIZE, NULL, tskIDLE_PRIORITY + 3,  NULL);
+    
+    //WIFI
+    xTaskCreate(tcp_server_task, "tcp_server", 4096, NULL, configMAX_PRIORITIES - 3, NULL);
+    xTaskCreate(tcp_client_task, "tcp_client", 4096, NULL, configMAX_PRIORITIES - 3, NULL);
+    //END WIFI
+
+	/* User code 2 ---------------------------------------------------------------*/
+
+   	if(wifiStaSSID[0]){
+   		lastStateWifi = STATEWIFI_CONNECTING;
+   		esp_wifi_connect();
+   	}
+
+    /* END User code 2 -----------------------------------------------------------*/
+
+	
+}

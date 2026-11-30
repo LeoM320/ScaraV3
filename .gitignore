@@ -19,13 +19,14 @@ tests/*.csv
 # Documentos de trabajo: no se suben al repositorio (CLAUDE.md si, 30/11/2026)
 SPEC.md
 
-# Codigo de referencia (TP2, microrl original): solo lectura, no se sube
-reference/
+# Material de referencia: se sube todo salvo el .rar de ScadaRobot (43 MB, casi todo build de otro proyecto)
+ScadaAndGate/GATEWAY_ESP32/reference/*.rar
 
 # Gateway ESP32 / SCADA: salidas de compilacion, dependencias y copias
 ScadaAndGate/GATEWAY_ESP32/build/
 ScadaAndGate/GATEWAY_ESP32/managed_components/
 ScadaAndGate/GATEWAY_ESP32/sdkconfig.old
+# gateway_completo.bin es una imagen de flash: puede traer la WiFi guardada en NVS
 ScadaAndGate/GATEWAY_ESP32/*.bin
 ScadaAndGate/*.zip
 node_modules/
