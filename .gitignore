@@ -33,3 +33,7 @@ node_modules/
 
 # Configuracion local de Claude Code
 .claude/
+
+# Firmware compilado por tools/compilar.py
+build_fw/
+__pycache__/
