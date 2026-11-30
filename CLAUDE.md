@@ -13,7 +13,7 @@ un SCADA en Node.js. Uno de los dos robots puede ser del otro grupo, que solo cu
 | `ScadaAndGate/GATEWAY_ESP32/` | Gateway ESP32-S3 (ESP-IDF 6): Modbus RTU maestro hacia los robots, HMI web (`main/index.html`) y servidor TCP UNER para el SCADA. |
 | `ScadaAndGate/SCADA_SCARA/` | SCADA en Node.js: sirve la misma `index.html` del ESP en modo solo lectura y habla UNER por TCP con el gateway. |
 | `versionDefinitivaModbus.pdf`, `versionDefinitivaCanbus.pdf` | Acuerdo con el otro grupo. Se cumple estricto. |
-| `reference/` | Código de referencia, no se sube. |
+| `reference/` (y las de `ScadaAndGate/*/reference/`) | Material de referencia: microrl original, enunciados, acuerdo viejo, protocolo UNER, ejemplos. Solo lectura. |
 
 Módulos del firmware: `main` (init y bucle), `perifericos`, `sistema`, `consola` + `microrl`
 (consola de pruebas), `brazo` + `cinematica` (hombro y codo, lazos), `extremo` (barra vertical y
