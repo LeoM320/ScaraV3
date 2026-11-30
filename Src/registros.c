@@ -17,6 +17,7 @@
 #include "ciclo.h"
 #include "config.h"
 #include "buscar.h"
+#include "seguridad.h"
 
 #define REGS_PERIODO	100		///< Cada cuanto se rearma el mapa [ms].
 
@@ -89,7 +90,8 @@ void regs_actualizar(void)
  * - REG_ROL: 1 maestro o 2 esclavo; se guarda en flash. No con el ciclo en marcha.
  * - REG_INICIO: solo en el maestro: 1 arranca el ciclo (con los homing que falten); 0 lo
  *   detiene (y rearma despues de una falla). El maestro lo pasa al esclavo por CAN (0x010:
- *   inicio de ciclo / espera); el esclavo contesta 0x04.
+ *   inicio de ciclo / espera); el esclavo contesta 0x04. En los dos, 0 tambien libera la
+ *   emergencia enclavada por el boton (si el pulsador no esta apretado).
  * - REG_CMD_X, REG_CMD_Y: solo se guardan (ejes del robot, mm x10); los usa REG_ACCION.
  * - REG_ACCION: 1 mover a (CMD_X, CMD_Y); 2 grabar (CMD_X, CMD_Y) como A; 3 como B (ver
  *   ciclo_accion). Los puntos se guardan en flash.
@@ -121,6 +123,9 @@ uint8_t regs_escribir(uint16_t i, uint16_t v)
 	case REG_INICIO:
 		if (v > 1) {
 			return 0x03;
+		}
+		if (v == 0 && seguridad_liberar()) {
+			return 0;				/* emergencia del boton liberada: el ciclo pasa a manual */
 		}
 		if (cfg.rol == 2) {
 			return 0x04;			/* el ciclo del esclavo lo manda el maestro por CAN (0x010) */

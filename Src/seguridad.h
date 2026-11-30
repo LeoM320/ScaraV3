@@ -28,6 +28,7 @@ extern volatile uint8_t ext_fin_crudo[2];
 
 void seguridad_emergencia(uint8_t motivo);
 int seguridad_en_emergencia(void);
+int seguridad_liberar(void);
 int finales_revisar(void);
 int parada_revisar(void);
 void leds_actualizar(void);

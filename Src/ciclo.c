@@ -964,6 +964,7 @@ void cmd_ciclo(int argc, const char *const *argv)
 	if (argc == 2 && strcmp(argv[1], "on") == 0) {
 		error = ciclo_arrancar();
 	} else if (argc == 2 && strcmp(argv[1], "off") == 0) {
+		seguridad_liberar();		/* tambien libera la emergencia enclavada por el boton */
 		ciclo_detener();
 	} else if ((argc == 3 || argc == 5) && strcmp(argv[1], "punto") == 0
 			   && (strcmp(argv[2], "a") == 0 || strcmp(argv[2], "b") == 0)) {

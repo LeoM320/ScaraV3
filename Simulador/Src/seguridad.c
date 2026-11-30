@@ -26,7 +26,8 @@
 #define PCF_DIR		0x20	///< Direccion I2C del PCF8574 (A0..A2 a GND).
 #define PCF_PERIODO	5		///< Cada cuanto se leen los finales y el PCF8574 [ms].
 #define PCF_FIN_EXT	4		///< Bit del final axial del extremo (P4); el de giro es el siguiente (P5).
-#define PCF_EMERG	7		///< Bit del boton de emergencia (P7, normal abierto a GND: 0 = apretado).
+#define PCF_EMERG	7		///< Bit del boton de emergencia (P7, pulsador a GND: 0 = apretado).
+#define EMERG_LIBERA_MS	2000	///< Pulsado largo del boton que libera la emergencia enclavada [ms].
 /* SIMULADOR: los finales de hombro y codo (PB2, PB1) los da sim_fin(). */	///< Finales de hombro y codo en GPIOB (FinHom PB2, FinCod PB1).
 volatile uint8_t pcf_ok = 0;		///< 1 si el PCF8574 respondio en la ultima lectura.
 volatile uint8_t pcf_int = 0;	///< 1 = el PCF8574 bajo su INT (PA15): leerlo ya.
@@ -39,7 +40,10 @@ static uint32_t fin_desde[2] = {0, 0};	///< Desde cuando [ms] la lectura coincid
 uint8_t fin_alto[2] = {0, 0};		///< Lecturas seguidas con el final en 1 estando libre:
 											///< 2 o mas (5 a 10 ms) = el final se esta tocando.
 volatile uint8_t parada = 0;	///< Parada de emergencia sin avisar (PARADA_*, seguridad.h).
-uint8_t emerg_boton = 0;		///< 1 mientras el boton de emergencia esta apretado.
+uint8_t emerg_boton = 0;		///< 1 = emergencia enclavada por el boton (hasta liberarla).
+static uint8_t boton_apretado = 0;	///< 1 mientras el pulsador de emergencia esta apretado.
+static uint32_t boton_desde = 0;	///< Desde cuando [ms] esta apretado el pulsador.
+static uint8_t boton_soltado = 0;	///< 1 si se solto el pulsador despues de enclavar la emergencia.
 
 /**
  * @brief Atiende una lectura buena del PCF8574: si recien aparece pone todos sus pines en 1
@@ -60,18 +64,30 @@ static int pcf_atender(uint8_t v)
 		}
 	}
 
-	/* Boton de emergencia: al apretarlo corta servos y motores y avisa; mientras siga
-	 * apretado, los servos no se pueden volver a encender. */
-	static uint8_t emerg_antes = 0;
-	uint8_t emerg = (v & (1 << PCF_EMERG)) == 0;
-	if (emerg) {
-		TIM3->CCER &= ~SERVOS_CCER;
-		if (!emerg_antes) {
+	/* Boton de emergencia (pulsador): un toque la enclava (corta servos y motores y avisa).
+	 * Se libera soltandolo y volviendo a apretarlo EMERG_LIBERA_MS, o desde la HMI
+	 * (inicio_ciclo = 0) o la consola (ciclo off): seguridad_liberar(). Mientras este
+	 * enclavada, los servos no se pueden volver a encender. */
+	uint8_t apretado = (v & (1 << PCF_EMERG)) == 0;
+	if (apretado && !boton_apretado) {
+		boton_desde = ms;
+		if (!emerg_boton) {
+			emerg_boton = 1;
+			boton_soltado = 0;
 			seguridad_emergencia(PARADA_BOTON);
 		}
 	}
-	emerg_antes = emerg;
-	emerg_boton = emerg;
+	if (!apretado && emerg_boton) {
+		boton_soltado = 1;
+	}
+	boton_apretado = apretado;
+	if (emerg_boton && apretado && boton_soltado && (uint32_t)(ms - boton_desde) >= EMERG_LIBERA_MS) {
+		emerg_boton = 0;			/* pulsado largo: liberada (ciclo pasa a manual y avisa) */
+		boton_soltado = 0;
+	}
+	if (emerg_boton) {
+		TIM3->CCER &= ~SERVOS_CCER;
+	}
 
 	ext_fin_crudo[0] = (v >> PCF_FIN_EXT) & 1;
 	ext_fin_crudo[1] = (v >> (PCF_FIN_EXT + 1)) & 1;
@@ -118,7 +134,7 @@ int finales_revisar(void)
 			ext_fin_crudo[0] = ext_fin_crudo[1] = 1;
 			if (pcf_ok) {
 				pcf_ok = 0;
-				emerg_boton = 0;
+				boton_apretado = 0;		/* una emergencia enclavada sigue: se libera desde la HMI */
 				enviar("\r\nfin: el PCF8574 no responde; sin boton de emergencia ni finales del extremo");
 				aviso = 1;
 			}
@@ -285,7 +301,22 @@ void seguridad_emergencia(uint8_t motivo)
 }
 
 /**
- * @brief Dice si hay una emergencia sostenida: el boton apretado o la emergencia remota en 1.
+ * @brief Libera la emergencia enclavada por el boton (la llaman inicio_ciclo = 0 por Modbus y
+ *        "ciclo off"). No la libera si el pulsador sigue apretado.
+ * @return 1 si habia una emergencia del boton y se libero; 0 si no habia o no se pudo.
+ */
+int seguridad_liberar(void)
+{
+	if (!emerg_boton || boton_apretado) {
+		return 0;
+	}
+	emerg_boton = 0;
+	boton_soltado = 0;
+	return 1;
+}
+
+/**
+ * @brief Dice si hay una emergencia sostenida: enclavada por el boton o la remota en 1.
  *        Mientras dure, la maquina de estados no sale de EMERGENCIA.
  * @return 1 si hay emergencia.
  */
