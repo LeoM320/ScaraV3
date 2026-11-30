@@ -434,14 +434,14 @@ function textoPunto(p) { return p ? p[0] + ', ' + p[1] : '-'; }
 function tarjeta(i, q) {
   var est = !q.online ? '<span class="err">sin respuesta</span>' :
     '<span class="' + (q.error ? 'err' : 'ok') + '">' + (ERROR[q.error] || q.error) + '</span>';
-  var pts = vista.pts[i] || {}, gl = aComun(i, [q.x, q.y]);
+  /* Datos crudos del robot (40020..40024), en sus ejes: no dependen de la base de Vista. */
+  var pts = vista.pts[i] || {};
   $('c' + (i + 1)).innerHTML = '<h3 style="color:' + COL[i] + '">Robot ' + (i + 1) + ' <span class="mut">' + (q.online ? (ROL[q.rol] || 'rol ' + q.rol) : '') + '</span></h3>' +
     fila('Estado (40002)', est) +
     fila('Ciclo (40006)', q.inicio ? 'iniciado' : 'detenido') +
-    fila('X / Y (sus ejes)', q.x.toFixed(1) + ' / ' + q.y.toFixed(1) + ' mm') +
-    fila('X / Y (global)', gl[0].toFixed(1) + ' / ' + gl[1].toFixed(1) + ' mm') +
-    fila('θ1 / θ2', q.q1.toFixed(1) + '° / ' + q.q2.toFixed(1) + '°') +
-    fila('Error cartesiano', q.errxy.toFixed(1) + ' mm') +
+    fila('X / Y (40020/21)', q.x.toFixed(1) + ' / ' + q.y.toFixed(1) + ' mm') +
+    fila('θ1 / θ2 (40022/23)', q.q1.toFixed(1) + '° / ' + q.q2.toFixed(1) + '°') +
+    fila('Error cartesiano (40024)', q.errxy.toFixed(1) + ' mm') +
     fila('Pieza / zona I', (q.pieza ? 'sí' : 'no') + ' / ' + (q.zona ? 'dentro' : 'fuera')) +
     fila('Largo de pieza', q.largo ? q.largo + ' mm' : '-') +
     fila('Velocidad h / c', q.vh + ' % / ' + q.vc + ' %') +
