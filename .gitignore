@@ -37,3 +37,6 @@ node_modules/
 # Firmware compilado por tools/compilar.py
 build_fw/
 __pycache__/
+
+# Temporales de Office (archivo abierto)
+~$*
