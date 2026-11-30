@@ -80,7 +80,7 @@ de la caja con tof1), `ciclo` (ciclo de trabajo e interlock), `can` (MCP2515), `
 | `python tools/consola.py pcb\|sim --seguir seg [archivo] [--hasta patron]` | Sigue la consola en vivo. |
 | `python tools/ciclo_mon.py [seg] [--iniciar] [--esp IP]` | Monitorea los registros por el gateway y detiene el ciclo si un robot da error. Solo con `--iniciar` arranca el ciclo. |
 | `python tools/proxy_hmi.py [--esp IP]` | Sirve la `index.html` del repo en http://127.0.0.1:8765 contra el gateway real, para probar la HMI sin grabar el ESP. |
-| `.	ools\grabar_esp.ps1 [-Puerto COM6] [-SoloCompilar]` | Compila y graba el gateway con ESP-IDF 6. |
+| `.\tools\grabar_esp.ps1 [-Puerto COM6] [-SoloCompilar]` | Compila y graba el gateway con ESP-IDF 6. |
 
 - La consola usa las direcciones del `.elf` de `build_fw/`: tiene que ser el mismo que está
   grabado. Si se cambió el código después de grabar, compilar y grabar antes de usarla.
