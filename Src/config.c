@@ -42,7 +42,8 @@ static const config_t fabrica = {
 	.garra_abre = 0,
 	.punto = {{2000, 2000}, {2000, -2000}},
 	.giro_offset = 0,
-	.base = {0, 0, 0},
+	.busca_mm = 0,
+	.base = {0, 0},
 };
 
 config_t cfg;	///< Configuracion en uso.
@@ -172,17 +173,15 @@ const char *config_guardar(void)
 }
 
 /**
- * @brief config [guardar | fabrica | base <x> <y> <giro>]: muestra la configuracion, la graba,
- *        vuelve a la de fabrica o cambia la base en el sistema comun (mm, mm, grados). Nada se
- *        graba solo: para dejarlo hay que hacer "config guardar".
+ * @brief config [guardar | fabrica]: muestra la configuracion, la graba o vuelve a la de
+ *        fabrica. Nada se graba solo: para dejarlo hay que hacer "config guardar".
  * @param argc cantidad de palabras.
  * @param argv palabras de la linea.
  */
 void cmd_config(int argc, const char *const *argv)
 {
 	char resp[260];
-	char ax[12], ay[12], bx[12], by[12], px[12], py[12], pr[12];
-	int v[3];
+	char ax[12], ay[12], bx[12], by[12];
 
 	if (argc == 2 && strcmp(argv[1], "guardar") == 0) {
 		const char *error = config_guardar();
@@ -193,30 +192,17 @@ void cmd_config(int argc, const char *const *argv)
 		}
 	} else if (argc == 2 && strcmp(argv[1], "fabrica") == 0) {
 		cfg = fabrica;
-	} else if (argc == 5 && strcmp(argv[1], "base") == 0) {
-		if (!leer_entero(argv[2], -2000, 2000, &v[0]) || !leer_entero(argv[3], -2000, 2000, &v[1])
-			|| !leer_entero(argv[4], -180, 180, &v[2])) {
-			enviar("ERROR: uso: config base <x> <y> <giro> (mm, mm, grados)\r\n");
-			return;
-		}
-		cfg.base[0] = v[0] * 10;
-		cfg.base[1] = v[1] * 10;
-		cfg.base[2] = v[2] * 10;
 	} else if (argc != 1) {
-		enviar("ERROR: uso: config [guardar | fabrica | base <x> <y> <giro>]\r\n");
+		enviar("ERROR: uso: config [guardar | fabrica]\r\n");
 		return;
 	}
 	texto_decimas(ax, cfg.punto[0][0]);
 	texto_decimas(ay, cfg.punto[0][1]);
 	texto_decimas(bx, cfg.punto[1][0]);
 	texto_decimas(by, cfg.punto[1][1]);
-	texto_decimas(px, cfg.base[0]);
-	texto_decimas(py, cfg.base[1]);
-	texto_decimas(pr, cfg.base[2]);
-	snprintf(resp, sizeof(resp), "config: modbus id %u, rol %s, A (%s, %s) mm, B (%s, %s) mm, garra abre en %u, giro offset %d, "
-			 "base en el sistema comun (%s, %s) mm giro %s grados%s\r\n",
+	snprintf(resp, sizeof(resp), "config: modbus id %u, rol %s, A (%s, %s) mm, B (%s, %s) mm, garra abre en %u, giro offset %d%s\r\n",
 			 cfg.modbus_id, (cfg.rol == 1) ? "maestro" : (cfg.rol == 2) ? "esclavo" : "solo", ax, ay, bx, by,
-			 cfg.garra_abre, cfg.giro_offset, px, py, pr,
+			 cfg.garra_abre, cfg.giro_offset,
 			 (memcmp((const void *)CONFIG_DIR, &cfg, sizeof(config_t)) == 0) ? " (grabada)" : " (sin grabar)");
 	enviar(resp);
 }

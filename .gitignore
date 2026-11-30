@@ -16,8 +16,7 @@ tests/test_parser
 tests/sim_move
 tests/*.csv
 
-# Documentos de trabajo: no se suben al repositorio
-CLAUDE.md
+# Documentos de trabajo: no se suben al repositorio (CLAUDE.md si, 30/11/2026)
 SPEC.md
 
 # Codigo de referencia (TP2, microrl original): solo lectura, no se sube
@@ -30,3 +29,6 @@ ScadaAndGate/GATEWAY_ESP32/sdkconfig.old
 ScadaAndGate/GATEWAY_ESP32/*.bin
 ScadaAndGate/*.zip
 node_modules/
+
+# Configuracion local de Claude Code
+.claude/

@@ -1018,17 +1018,6 @@ CONFIG_GW_MB_FALLOS_OFFLINE=3
 # default:
 CONFIG_GW_MB_REINTENTO_OFFLINE_MS=1000
 # end of Modbus RTU por RS-485 (los dos robots)
-
-#
-# Consola del STM32 (UART directa, tramas UNER)
-#
-# default:
-CONFIG_GW_CON_UART=1
-# default:
-CONFIG_GW_CON_TX=17
-# default:
-CONFIG_GW_CON_RX=18
-# end of Consola del STM32 (UART directa, tramas UNER)
 # end of Gateway SCARA
 
 #
@@ -2651,8 +2640,7 @@ CONFIG_LWIP_TIMERS_ONDEMAND=y
 CONFIG_LWIP_ND6=y
 # default:
 # CONFIG_LWIP_FORCE_ROUTER_FORWARDING is not set
-# default:
-CONFIG_LWIP_MAX_SOCKETS=10
+CONFIG_LWIP_MAX_SOCKETS=16
 # default:
 # CONFIG_LWIP_USE_ONLY_LWIP_SELECT is not set
 # default:

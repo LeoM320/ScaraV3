@@ -19,7 +19,5 @@ float cin_angulo(int i, int32_t q);
 int32_t cin_lazo(int i, float t);
 void cin_directa(int32_t q1, int32_t q2, float *x, float *y);
 int cin_inversa(float x, float y, int lado, int32_t *q1, int32_t *q2);
-void cin_a_comun(float xb, float yb, float *xc, float *yc);
-void cin_a_base(float xc, float yc, float *xb, float *yb);
 
 #endif

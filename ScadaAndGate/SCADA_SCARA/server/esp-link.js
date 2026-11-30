@@ -65,6 +65,8 @@ class EspLink extends EventEmitter {
     this.socket = socket;
     this.parser = new UnerParser();
     socket.setNoDelay(true);
+    socket.setKeepAlive(true, 3000); // si el ESP32 se reinicia, el socket viejo no queda colgado
+    this.vencidos = 0;
 
     socket.on('connect', () => {
       this.connected = true;
@@ -86,7 +88,11 @@ class EspLink extends EventEmitter {
     if (this.inflight || !this.connected || this.queue.length === 0) return;
     const item = this.queue.shift();
     this.inflight = item;
-    item.timer = setTimeout(() => this._settle(item, new Error('timeout esperando al ESP32')), item.timeoutMs);
+    item.timer = setTimeout(() => {
+      this._settle(item, new Error('timeout esperando al ESP32'));
+      // Tres sin respuesta seguidas: la conexion esta muerta (ESP32 reiniciado); se reconecta.
+      if (++this.vencidos >= 3 && this.socket) this.socket.destroy();
+    }, item.timeoutMs);
     if (!item.silent) this.emit('tx', { cmd: item.cmd, hex: toHex(item.frame) });
     this.socket.write(item.frame);
   }
@@ -111,6 +117,7 @@ class EspLink extends EventEmitter {
   _settle(item, err, payload) {
     if (this.inflight !== item) return;
     clearTimeout(item.timer);
+    if (!err) this.vencidos = 0;
     this.inflight = null;
     if (err) item.reject(err);
     else item.resolve(payload);

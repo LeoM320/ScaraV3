@@ -66,6 +66,8 @@
 #define CAN_TIMEOUT		25		///< Esclavo: sin nada del maestro en este tiempo, enlace caido [ms].
 #define CAN_FALLOS		3		///< Maestro: envios seguidos sin respuesta para dar el enlace por caido.
 #define CAN_REINICIO_MS	1000	///< Si el MCP2515 no respondio, cada cuanto se lo vuelve a iniciar [ms].
+#define CAN_RX_MAX		8		///< Tramas que se leen como mucho por pasada del loop (29/11/2026: con el SPI
+								///< devolviendo basura el simulador quedo leyendo para siempre y se colgo).
 
 /* Codigos del PDF para 0x010 y 0x020. */
 #define PDF_ESPERA		0x00
@@ -220,6 +222,9 @@ static int can_enviar(uint16_t id, const uint8_t *b, uint8_t n)
 static int can_recibir(uint16_t *id, uint8_t *b)
 {
 	uint8_t f = mcp_leer(CANINTF);
+	if (f == 0xFF) {
+		return -1;				/* MISO en alto: el MCP2515 no contesta (todas las banderas a la vez no pasa) */
+	}
 	uint8_t cmd = (f & 0x01) ? MCP_LEER_RX0 : (f & 0x02) ? MCP_LEER_RX1 : 0;
 	if (cmd == 0) {
 		return -1;
@@ -408,7 +413,8 @@ int can_actualizar(void)
 	can_yo.vel[1] = regs[REG_VEL_CODO];
 
 	/* Recepcion: INT (PB12) en bajo mientras haya algo en los buffers. */
-	while (!(GPIOB->IDR & GPIO_IDR_ID12) && (n = can_recibir(&id, b)) >= 0) {
+	for (int leidas = 0; leidas < CAN_RX_MAX && !(GPIOB->IDR & GPIO_IDR_ID12)
+			&& (n = can_recibir(&id, b)) >= 0; leidas++) {
 		can_diag.leidas++;
 		can_diag.ultimo_id = id;
 		for (int k = 0; k < CAN_IDS; k++) {
@@ -455,6 +461,17 @@ int can_actualizar(void)
 		can_diag.eflg = mcp_leer(EFLG);
 		can_diag.int_pin = (GPIOB->IDR & GPIO_IDR_ID12) ? 1 : 0;
 		can_diag.vuelta++;
+		/* El MCP2515 se puede reiniciar solo (bajon de tension o falso contacto en el SPI): queda
+		 * en modo configuracion con CNF2 en 0 y deja de contestar en el bus. Se lo vuelve a iniciar
+		 * (29/11/2026: le paso al simulado y el maestro quedo sin enlace). */
+		static uint8_t desconfigurado;	/* lecturas seguidas mal: una sola puede ser ruido del SPI */
+		desconfigurado = (can_diag.cnf2 != 0x90 || (can_diag.canstat & 0xE0) != 0) ? desconfigurado + 1 : 0;
+		if (desconfigurado >= 2) {
+			desconfigurado = 0;
+			can_ok = 0;
+			enviar("\r\ncan: el MCP2515 perdio la configuracion; lo vuelvo a iniciar");
+			return 1;
+		}
 	}
 
 	int e = can_enlace();

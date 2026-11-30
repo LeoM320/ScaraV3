@@ -4,3 +4,6 @@ CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
+# HTTP de la HMI (6 + 2 internos) + TCP del SCADA (2) llenaban los 10 de fabrica:
+# con el SCADA conectado la HMI no respondia (30/11/2026).
+CONFIG_LWIP_MAX_SOCKETS=16

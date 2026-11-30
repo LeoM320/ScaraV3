@@ -65,6 +65,8 @@ static const int8_t pote_signo[2] = {1, -1};
 #define APROX_PASO_MAX 50	///< Correccion maxima por paso [centesimas de grado]: 0,5 grados.
 #define APROX_ESPERA 5		///< Ciclos de 20 ms entre pasos, para que el servo llegue (100 ms).
 #define APROX_PASOS_MAX 30	///< Pasos maximos; despues se queda donde esta (3 s).
+#define APROX_REARME 60		///< Ya listo, si el error pasa esto vuelve a corregir [centesimas de grado]: 0,6
+							///< grados (el doble de APROX_TOL: el rozamiento no lo hace oscilar).
 static uint8_t lazo_simple = 1;	///< 1 = modo simple; 0 = el lazo con correccion en marcha (el anterior).
 
 /**
@@ -203,6 +205,8 @@ static uint16_t srv_obj[3];			///< Angulo pedido [decimas de grado].
 static float srv_pos[3];			///< Angulo actual de la rampa [decimas de grado].
 static float srv_v[3];				///< Velocidad actual de la rampa [decimas por ciclo de 20 ms].
 #define SERVO_CORTE_MS 3000			///< Con "servo <nombre> <angulo>", el PWM se apaga este tiempo despues de llegar [ms].
+#define GRIPPER_CORTE_MS 1500		///< Lo mismo para el gripper [ms]: llega en menos de 1 s, y trabado contra la
+									///< caja o un tope se calentaba con 3 s (29/11/2026). La caja se sostiene sin PWM.
 static uint8_t srv_corte[3];		///< 1 = lo movio el comando servo: se apaga solo al llegar + SERVO_CORTE_MS.
 static uint32_t srv_llego[3];		///< Instante [ms] en que termino su rampa (el gripper: en que se movio).
 
@@ -291,7 +295,7 @@ static int servo_corte_revisar(void)
 			srv_corte[i] = 0;		/* lo movio otro (por ejemplo, la garra del ciclo) */
 			continue;
 		}
-		if ((uint32_t)(ms - srv_llego[i]) >= SERVO_CORTE_MS) {
+		if ((uint32_t)(ms - srv_llego[i]) >= ((i == SERVO_GRIPPER) ? GRIPPER_CORTE_MS : SERVO_CORTE_MS)) {
 			servo_apagar(i);
 			srv_corte[i] = 0;
 			snprintf(resp, sizeof(resp), "\r\nservo %s: PWM apagado", servos[i].nombre);
@@ -378,8 +382,11 @@ static const int16_t lazo_tabla[2][17] = {
 	 * ~128. Codo barrido con el hombro en 5. */
 	{-150, 850, 1855, 2720, 3830, 4780, 5880, 6910, 7800, 8815, 9850, 10915, 11945, 13020, 14220, 15420,
 	 16620},	/* hombro */
-	{-100, 750, 1690, 2580, 3830, 5040, 6310, 7340, 8185, 9060, 10100, 11180, 12385, 13515, 14595, 15605,
-	 16670},	/* codo */
+	/* 28/11/2026: codo corrido -530 (5,3 grados) en todo el recorrido: con el servo en 20 y 50 el
+	 * encoder marco 11,2/12,1 y 44,8 en vez de 16,9 y 50,4 (el servo patino respecto del brazo; el
+	 * cero del final se repetia). Antes: -100, 750, 1690, ... 16670. */
+	{-630, 220, 1160, 2050, 3300, 4510, 5780, 6810, 7655, 8530, 9570, 10650, 11855, 12985, 14065,
+	 15075, 16140},	/* codo */
 };
 
 /**
@@ -519,8 +526,9 @@ static int tray_avanzar(void)
  * En marcha no corrige nada (el servo sigue la rampa con el modelo) y deja todo listo
  * para empezar al llegar. Quieto en el objetivo, cada APROX_ESPERA ciclos mira el error:
  * si es mayor que APROX_TOL corre el servo ese error (como mucho APROX_PASO_MAX) y espera
- * que llegue; si ya esta dentro, o se hicieron APROX_PASOS_MAX pasos, queda listo y no
- * corrige mas hasta el proximo movimiento (asi el rozamiento no lo hace oscilar).
+ * que llegue; si ya esta dentro, o se hicieron APROX_PASOS_MAX pasos, queda listo. Listo,
+ * solo vuelve a corregir si el error pasa APROX_REARME (el doble de la tolerancia, asi el
+ * rozamiento no lo hace oscilar) y la vez anterior habia llegado dentro de los pasos.
  * La correccion se guarda en integ: queda para el movimiento siguiente y el arranque del
  * lazo sin saltos (lazo_iniciar) sigue igual.
  * @param l lazo del eje.
@@ -536,7 +544,14 @@ static void lazo_aproximar(lazo_t *l, int32_t error, int quieto)
 		return;
 	}
 	if (l->aprox_listo) {
-		return;
+		if (labs(error) <= APROX_REARME || l->aprox_pasos >= APROX_PASOS_MAX) {
+			return;		/* en el objetivo, o la ultima vez no pudo llegar: no insiste */
+		}
+		/* Se corrio quieto (la toma vibra y cambia la carga, el servo cede): vuelve a
+		 * corregir hasta APROX_TOL. 29/11/2026: el hombro quedaba 1 a 2,4 grados corrido en A1. */
+		l->aprox_listo = 0;
+		l->aprox_pasos = 0;
+		l->aprox_espera = 0;
 	}
 	if (l->aprox_espera > 0) {
 		l->aprox_espera--;
@@ -1194,6 +1209,30 @@ const char *brazo_ir_libre(float x, float y)
 }
 
 /**
+ * @brief Dice si hay un homing del brazo en curso, contando el hueco entre el codo y el hombro
+ *        del "homing" de los dos (el codo ya termino y el hombro arranca en la vuelta siguiente).
+ * @return 1 si hay uno en curso.
+ */
+int homing_en_curso(void)
+{
+	return homing[0] || homing[1] || homing_hombro_despues;
+}
+
+/**
+ * @brief Corta el homing de los dos ejes, como "homing off": los servos quedan donde estan.
+ */
+void homing_cortar(void)
+{
+	homing_hombro_despues = 0;
+	for (int i = 0; i < 2; i++) {
+		if (homing[i]) {
+			homing[i] = 0;
+			lazos[i].activo = 0;
+		}
+	}
+}
+
+/**
  * @brief Corta cualquier recorrido: los ejes se quedan donde estan, con sus lazos activos.
  */
 void brazo_detener(void)
@@ -1383,7 +1422,8 @@ void cmd_servo(int argc, const char *const *argv)
 			servo_aplicar(s);
 			srv_corte[idx] = 1;
 			srv_llego[idx] = ms;
-			snprintf(resp, sizeof(resp), "%s: %d (directo, PWM %d s)\r\n", s->nombre, angulo, SERVO_CORTE_MS / 1000);
+			snprintf(resp, sizeof(resp), "%s: %d (directo, PWM %d ms)\r\n", s->nombre, angulo,
+					 (idx == SERVO_GRIPPER) ? GRIPPER_CORTE_MS : SERVO_CORTE_MS);
 			enviar(resp);
 			return;
 		}
@@ -1850,7 +1890,6 @@ void cmd_ir(int argc, const char *const *argv)
 	char resp[128];
 	char t1[12], t2[12];
 	int x, y, valor;
-	int32_t q[2], qa[2];
 
 	if (argc == 2 && strcmp(argv[1], "off") == 0) {
 		brazo_detener();
@@ -1891,10 +1930,50 @@ void cmd_ir(int argc, const char *const *argv)
 		enviar("ERROR: uso: ir <x> <y> (mm) | ir libre <x> <y> | ir vel <mm/s> | ir acel <mm/s2> | ir off\r\n");
 		return;
 	}
+	const char *error = brazo_ir_recta(x, y, tray_vel, tray_acel);
+	if (error != NULL) {
+		snprintf(resp, sizeof(resp), "ERROR: %s\r\n", error);
+		enviar(resp);
+		return;
+	}
+	if (!tray.activo) {
+		enviar("ir: ya esta ahi\r\n");
+		return;
+	}
+
+	char t3[12], t4[12];
+	texto_decimas(t1, (int32_t)(tray.x0 * 10));
+	texto_decimas(t2, (int32_t)(tray.y0 * 10));
+	texto_decimas(t3, (int32_t)(tray.largo * 10));
+	texto_decimas(t4, (int32_t)(tray.vmax / 0.02f * 10));
+	snprintf(resp, sizeof(resp), "ir: (%s, %s) -> (%d, %d) mm, %s mm a %s mm/s\r\n", t1, t2, x, y, t3, t4);
+	enviar(resp);
+}
+
+/**
+ * @brief Arranca un recorrido en linea recta de la punta hasta (x, y), como "ir <x> <y>"
+ *        (29/11/2026: sale de cmd_ir para que lo use tambien la busqueda de la caja).
+ *
+ * Enciende los lazos apagados como "lazo" (sin saltos) y deja los dos quietos donde estan.
+ * La recta sale de la referencia actual. Revisa TRAY_PUNTOS puntos con la cinematica inversa
+ * (todos al alcance, con el codo del mismo lado que ahora y dentro de los limites de cada
+ * eje), mide cuanto gira cada eje por mm y, si a la velocidad pedida algun eje pasaria de
+ * TRAY_EJE_MAX, la baja. El recorrido lo hace tray_avanzar() desde lazo_actualizar().
+ * @param x destino [mm].
+ * @param y destino [mm].
+ * @param vel velocidad maxima de la punta [mm/s].
+ * @param acel aceleracion y frenado [mm/s2].
+ * @return NULL si arranco o si ya estaba ahi (tray.activo queda en 0); si no, el motivo.
+ */
+const char *brazo_ir_recta(float x, float y, float vel, float acel)
+{
+	static char motivo[96];
+	char t1[12], t2[12];
+	int32_t q[2], qa[2];
+
 	for (int i = 0; i < 2; i++) {
 		if (homing[i]) {
-			enviar("ERROR: hay un eje haciendo homing\r\n");
-			return;
+			return "hay un eje haciendo homing";
 		}
 	}
 
@@ -1905,9 +1984,8 @@ void cmd_ir(int argc, const char *const *argv)
 		if (error != NULL) {
 			lazos[0].activo = 0;
 			lazos[1].activo = 0;
-			snprintf(resp, sizeof(resp), "ERROR: %s: %s\r\n", pote_nombre[i], error);
-			enviar(resp);
-			return;
+			snprintf(motivo, sizeof(motivo), "%s: %s", pote_nombre[i], error);
+			return motivo;
 		}
 		lazos[i].objetivo = lazos[i].ref;
 		lazos[i].ref_f = lazos[i].ref;
@@ -1923,6 +2001,9 @@ void cmd_ir(int argc, const char *const *argv)
 	float dy = y - y0;
 	float largo = raiz(dx * dx + dy * dy);
 	int lado = (cin_angulo(1, lazos[1].ref) >= 0) ? 1 : -1;
+	if (largo < 0.5f) {
+		return NULL;
+	}
 
 	/* Revisar la recta y medir cuanto gira cada eje por mm. */
 	float giro = 0;		/* maximo de centesimas de grado por mm, de los dos ejes */
@@ -1933,10 +2014,9 @@ void cmd_ir(int argc, const char *const *argv)
 		if (!cin_inversa(x0 + f * dx, y0 + f * dy, lado, &q[0], &q[1])) {
 			texto_decimas(t1, (int32_t)((x0 + f * dx) * 10));
 			texto_decimas(t2, (int32_t)((y0 + f * dy) * 10));
-			snprintf(resp, sizeof(resp), "ERROR: (%s, %s) mm fuera de alcance o de los limites de los ejes (codo de este lado)\r\n",
+			snprintf(motivo, sizeof(motivo), "(%s, %s) mm fuera de alcance o de los limites de los ejes (codo de este lado)",
 					 t1, t2);
-			enviar(resp);
-			return;
+			return motivo;
 		}
 		for (int i = 0; i < 2; i++) {
 			float g = labs(q[i] - qa[i]) / (largo / TRAY_PUNTOS);
@@ -1946,12 +2026,7 @@ void cmd_ir(int argc, const char *const *argv)
 			qa[i] = q[i];
 		}
 	}
-	if (largo < 0.5f) {
-		enviar("ir: ya esta ahi\r\n");
-		return;
-	}
 
-	float vel = tray_vel;
 	if (giro * vel > TRAY_EJE_MAX) {
 		vel = TRAY_EJE_MAX / giro;
 	}
@@ -1963,15 +2038,8 @@ void cmd_ir(int argc, const char *const *argv)
 	tray.s = 0;
 	tray.v = 0;
 	tray.vmax = vel * 0.02f;
-	tray.a = tray_acel * 0.02f * 0.02f;
+	tray.a = acel * 0.02f * 0.02f;
 	tray.lado = lado;
 	tray.activo = 1;
-
-	char t3[12], t4[12];
-	texto_decimas(t1, (int32_t)(x0 * 10));
-	texto_decimas(t2, (int32_t)(y0 * 10));
-	texto_decimas(t3, (int32_t)(largo * 10));
-	texto_decimas(t4, (int32_t)(vel * 10));
-	snprintf(resp, sizeof(resp), "ir: (%s, %s) -> (%d, %d) mm, %s mm a %s mm/s\r\n", t1, t2, x, y, t3, t4);
-	enviar(resp);
+	return NULL;
 }

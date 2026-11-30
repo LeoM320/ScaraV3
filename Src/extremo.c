@@ -3,7 +3,7 @@
  * @brief   Extremo: motores N20 (L298N) que suben, bajan y giran la barra del gripper.
  *
  * Pines: IN1 PA2, IN2 PA3, IN3 PA4, IN4 PA5; ENA PA0 (TIM2_CH1), ENB PA1 (TIM2_CH2);
- * sensores KY: PB4 (motor A) y PB5 (motor B), muestreados por el SysTick cada 1 ms.
+ * sensores KY: PB5 (motor A) y PB4 (motor B), muestreados por el SysTick cada 1 ms.
  * Finales axial y de giro: P4 y P5 del PCF8574 (seguridad.c los lee, ext_vigilar los filtra).
  *
  * Organizacion: datos, salidas a los motores, muestreo y control (desde el SysTick),
@@ -23,9 +23,12 @@
 #define MOT_TIEMPO 2000		///< Duracion de "mot igual/opuesto" [ms].
 #define MOT_FLANCOS_RANURA 2	///< El KY cuenta los dos flancos: 2 por ranura, 60 por vuelta del disco (30 ranuras).
 #define MOT_QUIETO 50		///< ms sin flancos para dar a un motor por quieto.
-#define MOT_REBOTE 3		///< Muestras (ms) seguidas que tiene que durar un nivel del KY para contar el flanco.
+#define MOT_REBOTE 4		///< Muestras (ms) de mas que tiene que juntar un nivel nuevo del KY para contar
+							///< el flanco (filtro integrador, ver mot_muestrear). 28/11/2026, N20 nuevos: con
+							///< muestras seguidas y 8 ms el ruido cortaba cada nivel y no contaba casi nada.
 #define MOT_SIN_PULSOS 400	///< ms con potencia y sin ningun flanco: sensor que no cuenta o motor trabado.
 #define MOT_DESVIO_MAX 20	///< Flancos que un motor puede atrasarse o adelantarse de la referencia.
+#define MOT_IGUALAR 3		///< Flancos de mas que puede andar un motor para igualar al otro, que se paso.
 #define MOT_PERIODO 10		///< Periodo del control de movimiento [ms].
 #define MOT_LOG 32			///< Lineas de log que entran en el buffer (potencia de 2).
 
@@ -47,10 +50,15 @@ static const mot_hw_t mot_hw[2] = {
 	/* 19/11/2026: el usuario cambio los cables; "mot igual +" giraba horario y "mot opuesto +"
 	 * subia. Cuadra con los canales cruzados: el canal B del L298N mueve el motor A y el
 	 * canal A mueve el B al reves. Los KY siguen a su motor (PB4 = A, PB5 = B). */
-	{GPIOA, 4, 5, &TIM2->CCR2, 4},		/* A: + con IN3 PA4, - con IN4 PA5, ENB PA1 (TIM2_CH2), KY PB4 */
+	/* 28/11/2026, N20 nuevos: los KY quedaron cruzados. Con "mot paso sube 3" solo el B tenia
+	 * potencia y contaba el KY de PB4 (~100 flancos/s), mientras el de PB5 no se movia: el
+	 * motor A se lee en PB5 y el B en PB4. */
+	{GPIOA, 4, 5, &TIM2->CCR2, 5},		/* A: + con IN3 PA4, - con IN4 PA5, ENB PA1 (TIM2_CH2), KY PB5 */
 	/* 26/11/2026, PCB nueva: IN1/IN2 pasan de PB1/PB7 a PA2/PA3, mismo sentido. Sin probar:
-	 * verificarlo con "mot igual +" (tiene que bajar). */
-	{GPIOA, 2, 3, &TIM2->CCR1, 5},		/* B: + con IN1 PA2, - con IN2 PA3, ENA PA0 (TIM2_CH1), KY PB5 */
+	 * verificarlo con "mot igual +" (tiene que bajar).
+	 * 28/11/2026, N20 de menos rpm: "mot igual" giraba horario y "mot opuesto" bajaba: el B
+	 * nuevo gira al reves. Se invierten IN1/IN2 del B. */
+	{GPIOA, 3, 2, &TIM2->CCR1, 4},		/* B: + con IN2 PA3, - con IN1 PA2, ENA PA0 (TIM2_CH1), KY PB4 */
 };
 
 static volatile uint32_t mot_pulsos[2];		///< Flancos contados por cada sensor KY, sin signo.
@@ -62,11 +70,53 @@ static volatile int8_t mot_cuenta[2] = {1, 1};	///< Sentido con que se cuentan l
 static volatile uint8_t mot_nivel[2];		///< Nivel del KY en el ultimo flanco contado.
 static volatile uint32_t mot_flanco_ms[2];	///< Instante del ultimo flanco contado [ms].
 static volatile uint32_t mot_marcha_ms[2];	///< Instante desde el que el motor tiene potencia [ms].
-#define MOT_GRADOS_FLANCO 6	///< Grados del gripper por flanco de giro ((A - B) / 2): 30 ranuras = 360 grados.
-#define MOT_DECIMAS_MM_VUELTA 70	///< Avance de la barra por vuelta del disco (30 ranuras, 60 flancos) [decimas
-									///< de mm]: medido 7 mm. 1 flanco = 0,117 mm.
-#define MOT_RECORRIDO 722	///< Recorrido de la barra desde el fondo hasta el final axial [flancos]: medido 84,2 mm.
-#define MOT_BAJADA_MAX (MOT_RECORRIDO - 17)	///< Cuanto puede bajar desde el final axial [flancos]: 2 mm de margen.
+static volatile uint32_t mot_potencia_ms[2];	///< Ultimo instante con potencia en el motor [ms].
+static volatile uint32_t mot_ignorados[2];	///< Flancos sin potencia, que no se sumaron a mot_pos.
+static volatile int8_t mot_dir_ult[2];		///< Sentido del ultimo "mot paso"/"mot giro" de cada motor; 0 =
+											///< no se sabe de que lado quedo apoyado el engranaje.
+static int32_t mot_juego = 2;				///< Juego del engranaje al invertir el sentido [flancos de cada
+											///< motor]. 28/11/2026, N20 nuevos: 2 flancos (7 grados), probado a ojo
+											///< con +90/0/-90/0 (con 6 se pasaba 15 grados al volver). Antes,
+											///< "mot paso baja 1" despues de subir no movia la barra.
+#define MOT_INERCIA 100		///< ms despues de cortar la potencia en que todavia se cuentan flancos (el
+							///< N20 sigue 2 o 3 flancos por inercia). Despues no: con el disco parado
+							///< en el borde de una ranura el KY oscila y contaba solo (28/11/2026: el A
+							///< sumo 80 flancos quieto, con 4884 rebotes).
+/* MOT_MGRADOS_FLANCO y MOT_DECIMAS_MM_VUELTA estan en extremo.h. Las distancias en flancos de
+ * aca abajo se pasaron el 28/11/2026 a la escala medida con los N20 de menos rpm (0,11 mm
+ * por flanco); el recorrido no se volvio a medir. */
+/** Grados del gripper para un giro en flancos ((A - B) / 2). */
+static int32_t giro_grados(int32_t giro)
+{
+	return giro * MOT_MGRADOS_FLANCO / 1000;
+}
+
+/** Flancos de giro ((A - B) / 2) mas cercanos a un angulo del gripper en grados (redondea a los dos lados). */
+static int32_t giro_flancos(int32_t grados)
+{
+	return (grados >= 0) ? (grados * 1000 + MOT_MGRADOS_FLANCO / 2) / MOT_MGRADOS_FLANCO
+						 : -((-grados * 1000 + MOT_MGRADOS_FLANCO / 2) / MOT_MGRADOS_FLANCO);
+}
+
+/* Torsion del extremo: 28/11/2026, con los dos motores contando lo mismo, bajar 25 mm (227
+ * flancos) giraba la garra ~20 grados antihorario y subirlos la volvia al frente: el mecanismo
+ * gira la garra en proporcion al desplazamiento (los KY cuentan bien, rebotes ~0). Se compensa
+ * en los desplazamientos haciendo andar al A un poco mas que al B (mov.escala), y el giro real
+ * descuenta lo que esa diferencia mete en (A - B) / 2 desde la altura del ultimo cero de giro.
+ * 29/11/2026, recalibrada con los sensores arreglados: con 25, bajar 50 mm giraba la garra +30
+ * grados (se pasaba); con 9, de +3 a +3 grados. */
+static int32_t mot_torsion = 9;		///< Flancos de giro cada 1000 flancos de altura ("mot torsion n").
+static int32_t mot_giro_ref;		///< (A + B) / 2 donde el giro real valia (A - B) / 2 (homing, cero).
+
+/** Giro real del gripper [flancos de giro, + horario], sin la compensacion de la torsion. */
+static int32_t giro_actual(void)
+{
+	int32_t a = mot_pos[0], b = mot_pos[1];
+	return (a - b) / 2 - mot_torsion * ((a + b) / 2 - mot_giro_ref) / 1000;
+}
+
+#define MOT_RECORRIDO 765	///< Recorrido de la barra desde el fondo hasta el final axial [flancos]: 84,2 mm
+							///< (722 con los primeros N20).
 
 int32_t mot_tope;		///< (A + B) / 2 con la barra arriba, en el final axial [flancos].
 uint8_t mot_tope_ok;		///< 1 = mot_tope es valido (se vio el final axial desde que se puso el cero).
@@ -80,29 +130,39 @@ enum {
 	HOM_RECTO,		///< Gira hasta 0 grados (gripper recto).
 	HOM_BAJA_FIN,	///< Baja lo que falta para quedar MOT_HOMING_BAJA bajo el final axial.
 };
-#define MOT_HOMING_BAJA 43	///< Cuanto baja antes de buscar el final axial si ya lo tocaba [flancos]: 5 mm.
-#define MOT_HOMING_BAJA_GIRO 17	///< Cuanto baja desde el final axial antes de buscar el de giro [flancos]:
+#define MOT_HOMING_BAJA 45	///< Cuanto baja antes de buscar el final axial si ya lo tocaba [flancos]: 5 mm.
+#define MOT_HOMING_BAJA_GIRO 18	///< Cuanto baja desde el final axial antes de buscar el de giro [flancos]:
 								///< 2 mm. Pegada arriba la garra se trababa a 180 grados sin pulsar el
 								///< final de giro; con 4 mm no lo alcanzaba (16/11/2026).
-#define MOT_HOMING_GIRO 60	///< Giro maximo buscando el final de giro [flancos de giro]: una vuelta,
-							///< solo por si el final no anda.
 #define MOT_GIRO_FIN_MEDIDO 1	///< 1 = MOT_GIRO_FIN ya se midio y el homing pone el cero de giro.
-#define MOT_GIRO_FIN (-27)	///< Giro en el tope de giro respecto del 0 del gripper [flancos de giro]:
+#define MOT_GIRO_FIN (-22)	///< Giro en el tope de giro respecto del 0 del gripper [flancos de giro]:
 							///< el 16/11/2026, desde la garra frontal, se trabo a -180, -180 y -174
 							///< grados (el ultimo ya bajando 2 mm). Con -29 la garra quedaba 3 grados
 							///< horario de frontal; con -28 queda 3 antihorario (la resolucion es 6).
 							///< 27/11/2026, PCB nueva: con -28 quedaba cruzada hacia horario; -27
 							///< endereza 6 grados menos.
 							///< Antes: -144 (final de giro).
+							///< 28/11/2026: -30 = -105 grados: ahi se pulso el final de giro en un
+							///< "mot homing" que arranco con la garra de frente (N20 de menos rpm). El
+							///< -147 de antes era un motor frenado, no el final.
+							///< 28/11/2026, final de giro nuevo: -22 (-77 grados). Despues del homing
+							///< con -30 el frente quedaba a -7/-8,6 flancos de la cuenta.
+#define MOT_HOMING_PWM 800	///< Potencia fija con que el homing empuja el giro contra el final [0..1000]:
+							///< con 600 no llegaba a pulsarlo (28/11/2026).
+#define MOT_HOMING_GIRO_MS 20000	///< Tiempo maximo empujando el giro sin pulsar el final [ms].
 uint8_t mot_homing;		///< Fase de "mot homing" (HOM_*).
+uint8_t mot_homing_ok;		///< 1 si el ultimo "mot homing" termino bien (0 mientras corre o si fallo).
 static int32_t hom_giro_antes;	///< Giro al empezar el homing [flancos de giro].
+static int32_t hom_a0, hom_b0;	///< Posicion de A y B al empezar a empujar el giro [flancos].
 static int mov_arrancar(int desp, int giro, int32_t d);
 static volatile uint8_t mot_activo;			///< 1 mientras corre "mot igual/opuesto".
 static uint32_t mot_inicio;					///< Instante en que arranco [ms].
 static uint32_t mot_tiempo = MOT_TIEMPO;	///< Cuanto dura la corrida actual [ms].
 
 /** Ajustes del control de movimiento. */
-static int32_t mot_vel = 30;		///< Velocidad maxima de la referencia [flancos/s] (a fondo andan ~70).
+static int32_t mot_vel = 60;		///< Velocidad maxima de la referencia [flancos/s]. 28/11/2026, N20 de
+									///< menos rpm: a 70 el B llegaba a 1000 de potencia; 60 deja margen
+									///< (6,6 mm/s, 210 grados/s). Antes 30.
 static int32_t mot_acel = 150;		///< Aceleracion de la referencia [flancos/s^2].
 static int32_t mot_pwm0 = 300;		///< Potencia minima para que el motor se mueva [0..1000] (andan desde ~250).
 static int32_t mot_kv = 7;			///< Potencia por flanco/s de la referencia (avance directo; ~500 da 30 flancos/s).
@@ -116,6 +176,7 @@ static struct {
 	int32_t v;					///< Velocidad de la referencia [milesimas de flanco/s].
 	int32_t inicio[2];			///< Posicion de cada motor al arrancar [flancos].
 	int8_t dir[2];				///< Sentido de cada motor (+1/-1).
+	int32_t escala[2];			///< Flancos de cada motor cada 1000 de la referencia (torsion).
 	int32_t u[2];				///< Ultima potencia mandada, con signo relativo a dir.
 	uint32_t llego_ms;			///< Instante en que la referencia llego al final [ms].
 	volatile uint8_t fin;		///< 1 = llego, 2 = no se acomodo, 3 = se aparto de la referencia.
@@ -206,32 +267,42 @@ void mot_cortar(int frenar)
 	mov_giro = 0;
 }
 
-static uint8_t mot_distinto[2];	///< ms seguidos con el KY en un nivel distinto de mot_nivel.
+static uint8_t mot_distinto[2];	///< Integrador: muestras de mas con el KY en un nivel distinto de mot_nivel.
 
 /**
  * @brief Lee los sensores KY y cuenta los flancos. La llama el SysTick cada 1 ms.
  *
  * Por muestreo y no por interrupcion: con los motores andando la salida del KY tiene
  * rebotes y picos (hubo 60 flancos falsos en 3 ranuras), y leer el nivel dentro de la
- * interrupcion perdia flancos reales. Un cambio de nivel cuenta si se mantiene MOT_REBOTE
- * muestras seguidas; a fondo cada nivel dura ~14 ms.
- * El KY no da el sentido: se suma con el ultimo mandado (mot_cuenta).
+ * interrupcion perdia flancos reales. Filtro integrador: cada muestra del nivel nuevo suma 1
+ * y cada una del nivel viejo resta 1; el flanco cuenta al juntar MOT_REBOTE. Un pico suelto
+ * solo atrasa el flanco 1 ms, en vez de volver la cuenta a cero. A fondo cada nivel dura ~14 ms.
+ * El KY no da el sentido: se suma con el ultimo mandado (mot_cuenta). Sin potencia desde
+ * hace MOT_INERCIA ms los flancos solo van a mot_pulsos (diagnostico), no a la posicion.
  */
 static void mot_muestrear(void)
 {
 	for (int i = 0; i < 2; i++) {
+		if (mot_sentido[i] != 0) {
+			mot_potencia_ms[i] = ms;
+		}
 		uint8_t nivel = (GPIOB->IDR >> mot_hw[i].ky) & 1;
 		if (nivel == mot_nivel[i]) {
 			if (mot_distinto[i] != 0) {
 				mot_rebotes[i]++;
-				mot_distinto[i] = 0;
+				mot_distinto[i]--;
 			}
 		} else if (++mot_distinto[i] >= MOT_REBOTE) {
 			mot_distinto[i] = 0;
 			mot_nivel[i] = nivel;
 			mot_pulsos[i]++;
-			mot_pos[i] += mot_cuenta[i];
-			mot_flanco_ms[i] = ms;
+			if ((uint32_t)(ms - mot_potencia_ms[i]) < MOT_INERCIA) {
+				mot_pos[i] += mot_cuenta[i];
+				mot_flanco_ms[i] = ms;
+			} else {
+				mot_ignorados[i]++;
+				mot_dir_ult[i] = 0;	/* lo movieron a mano (o el KY oscila): el juego no se sabe */
+			}
 		}
 	}
 }
@@ -271,17 +342,43 @@ static void mov_controlar(void)
 	int final = (mov.r == mov.total);
 	int listo = final;
 	int llegaron[2];
+	int32_t avance[2];	/* recorrido de cada motor [milesimas de flanco] */
+	int32_t meta[2];	/* donde termina cada motor [milesimas de flanco] */
 	for (int i = 0; i < 2; i++) {
-		llegaron[i] = (mov.dir[i] * (mot_pos[i] - mov.inicio[i]) * 1000 >= mov.total);
+		/* Normalizado a la referencia: en un desplazamiento el A tiene que andar mas (torsion). */
+		avance[i] = mov.dir[i] * (mot_pos[i] - mov.inicio[i]) * 1000000 / mov.escala[i];
+	}
+	/* Si un motor se paso del final (inercia al frenar), el otro avanza lo mismo, hasta
+	 * MOT_IGUALAR flancos: cada flanco de diferencia entre A y B gira la garra 3 grados, y uno
+	 * o dos flancos de mas en el recorrido no importan (28/11/2026: el B se pasaba 1 a 3
+	 * flancos y la garra quedaba girada). Se iguala hasta quedar a 1 flanco, la resolucion
+	 * del KY: igualando justo, el que avanzaba tambien se pasaba 1 por inercia y los dos se
+	 * iban empujando hasta el tope. */
+	for (int i = 0; i < 2; i++) {
+		int32_t exceso = avance[1 - i] - mov.total - 1000;
+		if (exceso < 0) {
+			exceso = 0;
+		} else if (exceso > MOT_IGUALAR * 1000) {
+			exceso = MOT_IGUALAR * 1000;
+		}
+		meta[i] = mov.total + exceso;
+		llegaron[i] = (avance[i] >= meta[i]);
 	}
 
 	for (int i = 0; i < 2; i++) {
 		/* atraso en milesimas de flanco, positivo = el motor esta detras de la referencia */
-		int32_t atraso = mov.r - mov.dir[i] * (mot_pos[i] - mov.inicio[i]) * 1000;
+		int32_t atraso = mov.r - avance[i];
 		if (labs(atraso) > MOT_DESVIO_MAX * 1000) {
 			mot_cortar(1);
 			mov.fin = 3;
 			return;
+		}
+		/* "Sin pulsos" cuenta solo mientras el motor esta atrasado 2 flancos o mas: ahi tiene
+		 * que moverse. Adelantado o al dia puede quedarse quieto esperando a la referencia con
+		 * poca potencia, y con el juego del engranaje al cambiar de sentido tarda en arrancar
+		 * (28/11/2026, N20 nuevos: cortaba con los dos motores adelantados). */
+		if (atraso < 2000) {
+			mot_marcha_ms[i] = ms;
 		}
 		/* Nunca se invierte: el KY no da el sentido y contaria mal, y empujar para atras
 		 * con el otro motor suelto arrastra la barra. Adelantado = suelto; en el final,
@@ -297,13 +394,24 @@ static void mov_controlar(void)
 				mot_poner(i, 0, 0);
 			}
 		} else if (!final) {
-			u = mot_pwm0 + mot_kv * mov.v / 1000 + mot_kp * atraso / 1000;
-			if (u < mot_pwm0 / 2) {
-				u = 0;
+			/* Adelantado de la referencia: suelto. Con mot_pwm0 el N20 ya anda mas rapido que
+			 * una referencia corta, y empujarlo hasta 1,25 flancos adelante lo hacia ir a
+			 * tirones, cada motor por su lado (28/11/2026). */
+			if (atraso <= 0) {
+				/* Frenado y no suelto: suelto seguia de largo por inercia y en un giro de 90
+				 * grados los dos se pasaban 3 flancos (18 grados, 28/11/2026). */
+				mot_frenar(i);
+			} else {
+				u = mot_pwm0 + mot_kv * mov.v / 1000 + mot_kp * atraso / 1000;
+				mot_poner(i, mov.dir[i], (uint32_t)u);
 			}
-			mot_poner(i, u ? mov.dir[i] : 0, (uint32_t)u);
-		} else if (atraso >= 1000) {
-			u = mot_pwm0 + mot_kp * (atraso - 1000) / 1000;
+		} else if (meta[i] - avance[i] >= 1000) {
+			/* Mas 1 por ms desde que llego la referencia: arrancando desde quieto el N20 pide
+			 * mas que andando, y sin esto el motor A quedaba a 3 o 4 flancos (28/11/2026, 7 V). */
+			u = mot_pwm0 + mot_kp * (meta[i] - avance[i] - 1000) / 1000 + (int32_t)(ms - mov.llego_ms);
+			if (u > MOT_PWM_MAX) {
+				u = MOT_PWM_MAX;
+			}
 			mot_poner(i, mov.dir[i], (uint32_t)u);
 		} else {
 			mot_frenar(i);
@@ -367,12 +475,12 @@ void ext_vigilar(void)
 		mot_tope = (mot_pos[0] + mot_pos[1]) / 2;
 		mot_tope_ok = 1;
 	}
+	/* Sin corte por el fondo del recorrido ni por bajar sin mot homing: a pedido del usuario
+	 * (19/11/2026). Habia quedado aca al pasar a modulos el 27/11 y freno un "mot paso baja 1"
+	 * el 28/11. */
 	if (ext_fin[0] && mov_desp < 0) {
 		mot_cortar(1);
 		ext_parada = 1;
-	} else if (mov_desp > 0 && (!mot_tope_ok || (mot_pos[0] + mot_pos[1]) / 2 - mot_tope > MOT_BAJADA_MAX)) {
-		mot_cortar(1);
-		ext_parada = 6;
 	} else if (ext_fin[1] && mov_giro < 0) {
 		mot_cortar(1);
 		ext_parada = 2;
@@ -430,10 +538,35 @@ static void texto_altura(char *txt, size_t n)
 }
 
 /**
+ * @brief Empuja el giro antihorario contra el final de giro, con potencia fija.
+ * @return 1 (arranco).
+ */
+static int hom_empujar(void)
+{
+	/* Sin control y sin cortar por "sin pulsos": para pulsar el final la barra tiene que hacer
+	 * fuerza y en ese tramo un disco puede frenarse (28/11/2026). Lo corta el final de giro
+	 * (ext_vigilar, con mov_giro < 0) o mot_actualizar por angulo o por tiempo. */
+	__disable_irq();
+	hom_a0 = mot_pos[0];
+	hom_b0 = mot_pos[1];
+	mov_desp = 0;
+	mov_giro = -1;
+	mot_poner(0, -1, MOT_HOMING_PWM);	/* antihorario: A - y B + */
+	mot_poner(1, 1, MOT_HOMING_PWM);
+	mot_dir_ult[0] = -1;				/* el enderezado compensa el juego */
+	mot_dir_ult[1] = 1;
+	mot_inicio = ms;
+	mot_tiempo = MOT_HOMING_GIRO_MS;
+	mot_activo = 1;
+	__enable_irq();
+	return 1;
+}
+
+/**
  * @brief Sigue "mot homing" con cada fin de movimiento o parada. La llama mot_actualizar.
  *
  * Fases: (si arranco en el final axial, baja 5 mm) -> sube hasta el final axial -> baja
- * 2 mm -> gira antihorario hasta el final de giro, sin el limite de +-90 grados -> gira
+ * 2 mm -> empuja el giro antihorario hasta pulsar el final de giro (hom_empujar) -> gira
  * hasta 0 grados (gripper recto) -> baja 3 mm mas: queda 5 mm bajo el final axial. Si MOT_GIRO_FIN_MEDIDO,
  * en el final de giro corre la cuenta para que el giro valga MOT_GIRO_FIN ahi.
  * Cualquier otra cosa (error, parada distinta) corta el homing y se informa como siempre.
@@ -453,7 +586,7 @@ static int homing_seguir(uint8_t p, uint8_t f)
 	int ok = 1;
 	if (mot_homing == HOM_BAJA && (f == 1 || f == 2)) {
 		mot_homing = HOM_SUBE;
-		ok = mov_arrancar(-1, 0, MOT_RECORRIDO + 60);
+		ok = mov_arrancar(-1, 0, MOT_RECORRIDO + 100);
 		enviar("\r\nmot homing: subiendo hasta el final axial");
 	} else if (mot_homing == HOM_SUBE && p == 1) {
 		mot_homing = HOM_BAJA_GIRO;
@@ -461,13 +594,11 @@ static int homing_seguir(uint8_t p, uint8_t f)
 		enviar("\r\nmot homing: arriba; bajando 2 mm para buscar el final de giro");
 	} else if (mot_homing == HOM_BAJA_GIRO && (f == 1 || f == 2)) {
 		mot_homing = HOM_GIRA;
-		ok = mov_arrancar(0, -1, MOT_HOMING_GIRO);
+		ok = hom_empujar();
 		enviar("\r\nmot homing: girando antihorario hasta el final de giro");
-	} else if (mot_homing == HOM_GIRA && (p == 2 || p == 3 || p == 4 || f == 3)) {
-		/* p 3 o 4: un motor trabado (sin pulsos); f 3: un motor se aparto de la referencia.
-		 * Girando contra el tope un motor pierde pulsos y es normal: la garra frena siempre
-		 * en el mismo tope (~174 grados) antes de pulsar el final de giro y se toma como la
-		 * referencia. */
+	} else if (mot_homing == HOM_GIRA && p == 2) {
+		/* Solo el final de giro es la referencia. Antes tambien un motor frenado (sin pulsos
+		 * o apartado), y el 28/11/2026 tomo como final un disco frenado a -147 grados. */
 		int32_t k = 0;
 #if MOT_GIRO_FIN_MEDIDO
 		k = MOT_GIRO_FIN - giro;
@@ -482,7 +613,7 @@ static int homing_seguir(uint8_t p, uint8_t f)
 		__enable_irq();
 #endif
 		snprintf(resp, sizeof(resp), "\r\nmot homing: final de giro a %+ld grados del cero anterior y %+ld del angulo"
-				 " de partida; enderezando a 0", giro * MOT_GRADOS_FLANCO, (giro - hom_giro_antes) * MOT_GRADOS_FLANCO);
+				 " de partida; enderezando a 0", giro_grados(giro), giro_grados(giro) - giro_grados(hom_giro_antes));
 		enviar(resp);
 		int32_t delta = -(giro + k);	/* hasta giro 0: el gripper recto */
 		if (delta > 0) {
@@ -501,15 +632,17 @@ static int homing_seguir(uint8_t p, uint8_t f)
 		__disable_irq();
 		mot_pos[0] -= g0;
 		mot_pos[1] += g0;
+		mot_giro_ref = (mot_pos[0] + mot_pos[1]) / 2;	/* el giro real vale 0 a esta altura */
 		__enable_irq();
 		mot_homing = HOM_BAJA_FIN;
 		ok = mov_arrancar(1, 0, MOT_HOMING_BAJA - MOT_HOMING_BAJA_GIRO);
 		enviar("\r\nmot homing: bajando 3 mm mas (5 mm bajo el final axial)");
 	} else if (mot_homing == HOM_BAJA_FIN && (f == 1 || f == 2)) {
 		mot_homing = HOM_NO;
+		mot_homing_ok = 1;
 		char t1[40];
 		texto_altura(t1, sizeof(t1));
-		snprintf(resp, sizeof(resp), "\r\nmot homing: listo; %s, giro %+ld grados", t1, giro * MOT_GRADOS_FLANCO);
+		snprintf(resp, sizeof(resp), "\r\nmot homing: listo; %s, giro %+ld grados", t1, giro_grados(giro));
 		enviar(resp);
 	} else {
 		mot_homing = HOM_NO;
@@ -540,6 +673,22 @@ int mot_actualizar(void)
 		mot_log_lee = (k + 1) & (MOT_LOG - 1);
 		enviar(resp);
 		aviso = 1;
+	}
+	if (mot_homing == HOM_GIRA && mot_activo) {
+		/* Empujando el giro: corta solo por tiempo si no pulsa el final. Sin limite de angulo,
+		 * a pedido del usuario (28/11/2026): para pulsar el final la barra tiene que hacer
+		 * fuerza y las cuentas no sirven ahi. Antes del giro de 180 hay un tope mecanico. */
+		int32_t g = ((mot_pos[0] - hom_a0) - (mot_pos[1] - hom_b0)) / 2;
+		if ((uint32_t)(ms - mot_inicio) >= mot_tiempo) {
+			__disable_irq();
+			mot_cortar(1);
+			__enable_irq();
+			mot_homing = HOM_NO;
+			snprintf(resp, sizeof(resp), "\r\nmot homing: ERROR, no se pulso el final de giro (giro %+ld grados, %lu ms)",
+					 giro_grados(g), (unsigned long)(ms - mot_inicio));
+			enviar(resp);
+			aviso = 1;
+		}
 	}
 	if (mot_activo && (uint32_t)(ms - mot_inicio) >= mot_tiempo) {
 		__disable_irq();
@@ -583,7 +732,7 @@ int mot_actualizar(void)
 		int32_t a = mot_pos[0], b = mot_pos[1];
 		texto_altura(t1, sizeof(t1));
 		snprintf(resp, sizeof(resp), "\r\nmot: %s; A %+ld B %+ld flancos; %s, giro %+ld grados",
-				 estado[f - 1], a, b, t1, (a - b) / 2 * MOT_GRADOS_FLANCO);
+				 estado[f - 1], a, b, t1, giro_grados(giro_actual()));
 		enviar(resp);
 		aviso = 1;
 	}
@@ -638,12 +787,24 @@ static int mov_arrancar(int desp, int giro, int32_t d)
 	if (!mot_permitido(desp, giro, giro_final, bajada_final)) {
 		return 0;
 	}
+	/* Juego: si los dos invierten el sentido, primero recorren mot_juego flancos que no mueven
+	 * la barra. Se agregan al recorrido y se descuentan de la posicion antes de arrancar, asi al
+	 * terminar mot_pos dice donde quedo la barra. Con el sentido desconocido (despues de un
+	 * reset, "mot cero" o de moverlo a mano) no se compensa: a lo sumo se queda corto. Si
+	 * invierte uno solo, tampoco (los dos siguen la misma referencia). */
+	int32_t juego = (mot_dir_ult[0] == -da && mot_dir_ult[1] == -db) ? mot_juego : 0;
 	__disable_irq();
+	mot_pos[0] -= da * juego;
+	mot_pos[1] -= db * juego;
+	mot_dir_ult[0] = da;
+	mot_dir_ult[1] = db;
 	mov.inicio[0] = mot_pos[0];
 	mov.inicio[1] = mot_pos[1];
 	mov.dir[0] = da;
 	mov.dir[1] = db;
-	mov.total = d * 1000;
+	mov.escala[0] = (desp != 0) ? 1000 + mot_torsion : 1000;
+	mov.escala[1] = (desp != 0) ? 1000 - mot_torsion : 1000;
+	mov.total = (d + juego) * 1000;
 	mov.r = 0;
 	mov.v = 0;
 	mov.fin = 0;
@@ -663,14 +824,16 @@ static int mov_arrancar(int desp, int giro, int32_t d)
  *                                hasta 300) siguiendo la misma referencia: la barra va derecha.
  * - mot vel <1..70>           -> velocidad maxima [flancos/s; 2 flancos = 1 ranura].
  * - mot ajuste <pwm0> <kv> <kp> -> ajustes del control (ver mov_controlar).
+ * - mot juego <0..30>         -> flancos que se agregan al invertir el sentido (juego del engranaje).
+ * - mot torsion <-100..100>   -> giro que mete cada 1000 flancos de desplazamiento (se compensa).
  * - mot log on|off            -> durante "mot paso", cada 10 ms: M,ms,ref [decimas de
  *                                flanco],A,B,potencia A,potencia B.
  * - mot live                  -> flancos y pin de cada KY cada 100 ms.
  * - mot igual [+|-] [ms]      -> los dos en el mismo sentido al 100 % (+ baja), sin control.
  * - mot opuesto [+|-] [ms]    -> A en el sentido pedido y B al reves (+ horario), sin control.
- * - mot giro <-90..90>        -> gripper a ese angulo absoluto [grados, + horario], de a 6.
- * - mot sube|baja <mm>        -> desplaza la barra (0.1 a 50 mm, de a 0,117 mm), sin girarla.
- *                                Bajar pide conocer el final axial y no pasa de MOT_BAJADA_MAX.
+ * - mot giro <-90..90>        -> gripper a ese angulo absoluto [grados, + horario], de a 3,5.
+ * - mot sube|baja <mm>        -> desplaza la barra (0.1 a 50 mm, de a 0,11 mm), sin girarla.
+ *                                Sin limite abajo: el usuario lo pidio asi (19/11/2026).
  * - mot homing                -> sube hasta el final axial; ahi queda la referencia de altura.
  * - mot cero                  -> posicion de los dos motores en 0 (gripper en su 0).
  * - mot off                   -> suelta los dos ya.
@@ -686,10 +849,10 @@ void cmd_mot(int argc, const char *const *argv)
 	if (argc == 1) {
 		int32_t a = mot_pos[0], b = mot_pos[1];
 		texto_altura(t1, sizeof(t1));
-		snprintf(resp, sizeof(resp), "mot: %s; A %+ld B %+ld flancos (rebotes %lu %lu); %s, giro %+ld grados;"
+		snprintf(resp, sizeof(resp), "mot: %s; A %+ld B %+ld flancos (rebotes %lu %lu, sin potencia %lu %lu); %s, giro %+ld grados;"
 				 " finales axial %s, giro %s; vel %ld, ajuste %ld %ld %ld\r\n",
-				 mov.activo ? "paso" : (mot_activo ? "girando" : "quietos"), a, b, mot_rebotes[0], mot_rebotes[1], t1,
-				 (a - b) / 2 * MOT_GRADOS_FLANCO,
+				 mov.activo ? "paso" : (mot_activo ? "girando" : "quietos"), a, b, mot_rebotes[0], mot_rebotes[1], mot_ignorados[0], mot_ignorados[1], t1,
+				 giro_grados(giro_actual()),
 				 ext_fin[0] ? "pulsado" : "libre", ext_fin[1] ? "pulsado" : "libre", mot_vel, mot_pwm0, mot_kv, mot_kp);
 		enviar(resp);
 		return;
@@ -698,6 +861,7 @@ void cmd_mot(int argc, const char *const *argv)
 		__disable_irq();
 		mot_cortar(0);
 		__enable_irq();
+		mot_homing = HOM_NO;	/* corta tambien el mot homing */
 		snprintf(resp, sizeof(resp), "mot off; A %+ld B %+ld flancos\r\n", mot_pos[0], mot_pos[1]);
 		enviar(resp);
 		return;
@@ -709,6 +873,8 @@ void cmd_mot(int argc, const char *const *argv)
 		}
 		__disable_irq();
 		mot_pos[0] = mot_pos[1] = 0;
+		mot_dir_ult[0] = mot_dir_ult[1] = 0;	/* la pusieron a mano: el juego no se sabe */
+		mot_giro_ref = 0;
 		mot_tope_ok = 0;	/* el tope estaba en la cuenta vieja */
 		__enable_irq();
 		enviar("mot cero: A y B en 0\r\n");
@@ -741,14 +907,13 @@ void cmd_mot(int argc, const char *const *argv)
 		return;
 	}
 	if (strcmp(argv[1], "giro") == 0) {
-		/* Angulo absoluto del gripper, redondeado a MOT_GRADOS_FLANCO. */
+		/* Angulo absoluto del gripper, redondeado al flanco de giro mas cercano. */
 		if (argc != 3 || !leer_entero(argv[2], -720, 720, &v)) {
 			enviar("ERROR: uso: mot giro <-720..720 grados> (+ horario)\r\n");
 			return;
 		}
-		int32_t obj = (v >= 0) ? (v + MOT_GRADOS_FLANCO / 2) / MOT_GRADOS_FLANCO
-							   : -((-v + MOT_GRADOS_FLANCO / 2) / MOT_GRADOS_FLANCO);
-		int32_t delta = obj - (mot_pos[0] - mot_pos[1]) / 2;
+		int32_t obj = giro_flancos(v);
+		int32_t delta = obj - giro_actual();
 		if (delta == 0) {
 			enviar("mot giro: ya esta ahi\r\n");
 			return;
@@ -780,6 +945,37 @@ void cmd_mot(int argc, const char *const *argv)
 		enviar(resp);
 		return;
 	}
+	if (argc == 3 && strcmp(argv[1], "torsion") == 0) {
+		int t;
+		if (mov.activo || mot_activo) {
+			enviar("ERROR: los motores se estan moviendo\r\n");
+			return;
+		}
+		if (!leer_entero(argv[2], -100, 100, &t)) {
+			enviar("ERROR: uso: mot torsion <-100..100 flancos de giro cada 1000 de altura>\r\n");
+			return;
+		}
+		/* El giro real no cambia: se corre la referencia para que la cuenta nueva de lo mismo. */
+		int32_t g = giro_actual();
+		mot_torsion = t;
+		int32_t av = (mot_pos[0] + mot_pos[1]) / 2;
+		int32_t raw = (mot_pos[0] - mot_pos[1]) / 2;
+		mot_giro_ref = (t != 0) ? av - (raw - g) * 1000 / t : 0;
+		snprintf(resp, sizeof(resp), "mot torsion %d flancos de giro cada 1000 de altura\r\n", t);
+		enviar(resp);
+		return;
+	}
+	if (argc == 3 && strcmp(argv[1], "juego") == 0) {
+		int j;
+		if (!leer_entero(argv[2], 0, 30, &j)) {
+			enviar("ERROR: uso: mot juego <0..30 flancos>\r\n");
+			return;
+		}
+		mot_juego = j;
+		snprintf(resp, sizeof(resp), "mot juego %d flancos\r\n", j);
+		enviar(resp);
+		return;
+	}
 	if (argc == 2 && strcmp(argv[1], "homing") == 0) {
 		if (!pcf_ok) {
 			enviar("ERROR: el PCF8574 no responde: sin final axial no hay homing\r\n");
@@ -788,13 +984,14 @@ void cmd_mot(int argc, const char *const *argv)
 		/* Las fases siguientes las sigue homing_seguir. Si ya toca el final axial, primero baja
 		 * 5 mm para tocarlo de nuevo; si no, sube un poco mas que el recorrido entero: si no
 		 * encuentra el final, termina con error. */
-		hom_giro_antes = (mot_pos[0] - mot_pos[1]) / 2;
+		hom_giro_antes = giro_actual();
+		mot_homing_ok = 0;
 		if (ext_fin[0]) {
 			if (mov_arrancar(1, 0, MOT_HOMING_BAJA)) {
 				mot_homing = HOM_BAJA;
 				enviar("mot homing: bajando 5 mm del final axial\r\n");
 			}
-		} else if (mov_arrancar(-1, 0, MOT_RECORRIDO + 60)) {
+		} else if (mov_arrancar(-1, 0, MOT_RECORRIDO + 100)) {
 			mot_homing = HOM_SUBE;
 			enviar("mot homing: subiendo hasta el final axial\r\n");
 		}
@@ -857,6 +1054,7 @@ void cmd_mot(int argc, const char *const *argv)
 	mot_poner(1, igual ? s : -s, MOT_PWM_MAX);
 	mot_inicio = ms;
 	mot_activo = 1;
+	mot_dir_ult[0] = mot_dir_ult[1] = 0;	/* sin control: no se sigue el juego */
 	__enable_irq();
 	snprintf(resp, sizeof(resp), "mot %s: A %c, B %c al 100 %% durante %d ms\r\n", argv[1],
 			 (s > 0) ? '+' : '-', (mot_sentido[1] > 0) ? '+' : '-', tiempo);
@@ -898,11 +1096,11 @@ int32_t ext_bajada_mm10(void)
 
 /**
  * @brief Giro actual del gripper respecto de su 0.
- * @return giro [grados, + horario], de a MOT_GRADOS_FLANCO.
+ * @return giro [grados, + horario], de a 3,5.
  */
 int32_t ext_giro_grados(void)
 {
-	return (mot_pos[0] - mot_pos[1]) / 2 * MOT_GRADOS_FLANCO;
+	return giro_grados(giro_actual());
 }
 
 /**
@@ -930,7 +1128,7 @@ int ext_ir_altura(int32_t bajada_mm10)
  */
 int ext_ir_giro(int32_t grados)
 {
-	int32_t d = grados / MOT_GRADOS_FLANCO - (mot_pos[0] - mot_pos[1]) / 2;
+	int32_t d = giro_flancos(grados) - giro_actual();
 	ext_resultado = (d == 0) ? EXT_LISTO : EXT_EN_CURSO;
 	return (d == 0) || mov_arrancar(0, (d > 0) ? 1 : -1, labs(d));
 }

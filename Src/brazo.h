@@ -112,9 +112,12 @@ void servo_apagar(int i);
 const char *lazo_iniciar(int i, int32_t objetivo);
 int lazo_actualizar(void);
 int homing_actualizar(void);
+int homing_en_curso(void);
+void homing_cortar(void);
 float rampa_tiempo(float d, float v, float a);
 void brazo_detener(void);
 const char *brazo_ir_libre(float x, float y);
+const char *brazo_ir_recta(float x, float y, float vel, float acel);
 int brazo_quieto(void);
 int brazo_medir(int32_t q[2]);
 

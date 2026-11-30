@@ -19,20 +19,15 @@ enum {
 /** Paso del ciclo automatico (registro 40016). */
 enum {
 	P_NADA = 0,			///< Sin ciclo.
-	P_SUBIR,			///< Extremo a la altura de viaje.
-	P_ESPERA,			///< Esperando al otro robot (zona intermedia libre / pieza disponible).
+	P_HOMING,			///< Homing del brazo del arranque (si no estaba hecho).
+	P_SUBIR,			///< mot homing del arranque (retirada vertical y referencia de altura).
+	P_ESPERA,			///< Esperando al otro robot (interlock de la zona o pieza disponible).
 	P_CONFIRMA,			///< Interlock tomado: espera un intercambio CAN para confirmar.
 	P_IR,				///< Brazo yendo al punto A o B.
-	P_T_CERRAR,			///< Toma: cierra la garra para el barrido.
-	P_T_BAJAR,			///< Toma: baja a la altura del barrido.
-	P_T_GIRO_INI,		///< Toma: gira al principio del barrido.
-	P_T_BARRIDO,		///< Toma: gira una vuelta midiendo con tof1.
-	P_T_ABRIR,			///< Toma: abre la garra.
-	P_T_ORIENTAR,		///< Toma: gira a la orientacion de la pieza.
-	P_T_BAJAR_PIEZA,	///< Toma: baja hasta la pieza.
-	P_T_TOMAR,			///< Toma: cierra la garra sobre la pieza.
-	P_D_BAJAR,			///< Dejado: baja a la altura de toma.
-	P_D_SOLTAR,			///< Dejado: abre la garra.
+	P_T_RUTINA,			///< Toma: rutina de "tomar avanzado" (barrido, orienta, baja, cierra, homing).
+	P_D_RUTINA,			///< Dejado: baja, abre, mot homing y cierra la garra.
+	P_CAJA,				///< Toma: no habia caja; espera CAJA_REINTENTO_MS y vuelve a buscar.
+	P_ACERCA,			///< Zona ocupada: va al borde de la zona y despues espera ahi (P_ESPERA).
 };
 
 extern uint8_t ciclo_pieza;
@@ -42,7 +37,10 @@ extern uint16_t ciclo_vuelta_ds;
 uint8_t ciclo_estado(void);
 uint8_t ciclo_paso(void);
 uint8_t ciclo_listo(void);
+uint16_t ciclo_radio_mm(void);
+int ciclo_poner_radio(uint16_t mm);
 const char *ciclo_arrancar(void);
+uint32_t ciclo_demora_zona_ms(void);
 void ciclo_detener(void);
 uint8_t ciclo_accion(uint16_t accion, int16_t x, int16_t y);
 int ciclo_actualizar(void);

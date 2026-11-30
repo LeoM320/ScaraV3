@@ -17,5 +17,7 @@ void consola_descartar_tecla(void);
 void consola_tx_trama(const volatile uint8_t *trama, uint8_t n);
 int consola_tx_libre(void);
 int consola_ejecutar(int argc, const char *const *argv);
+void consola_interno(int argc, const char *const *argv);
+void led_latir(void);
 
 #endif

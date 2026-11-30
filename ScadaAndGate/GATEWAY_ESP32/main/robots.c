@@ -7,8 +7,7 @@
  *
  * Una sola tarea (task_bus) es duena del bus:
  * 1. Si hay un pedido de escritura en la cola, lo manda (funcion 06) y avisa a quien lo pidio.
- * 2. Lee los 64 registros del robot (funcion 03). Si responde excepcion (un robot que solo tiene
- *    los 24 del acuerdo), lee esos 24 y deja el resto en 0.
+ * 2. Lee los 24 registros del acuerdo (40001..40024, funcion 03), los mismos en los dos robots.
  * 3. Pausa GW_MB_PAUSA_MS y sigue con el otro robot.
  * Un robot con GW_MB_FALLOS_OFFLINE fallos seguidos pasa a offline y se pregunta solo cada
  * GW_MB_REINTENTO_OFFLINE_MS, asi no frena al otro con su timeout en cada vuelta.
@@ -30,7 +29,6 @@
 #define MB_BUF			512			///< Buffer de recepcion de la UART (bytes).
 #define MB_ESPERA_MS	1000		///< Tiempo maximo que espera quien pide una escritura.
 #define MB_RX_MAX		(5 + 2 * ROBOT_REGS + 32)	///< Bytes que se juntan como maximo esperando una respuesta.
-#define MB_REPRUEBA_US	(10 * 1000000LL)	///< Con un robot leido de a 24, cada cuanto se prueba de nuevo con 64.
 
 /** Resultado de una transaccion. */
 typedef enum {
@@ -179,8 +177,6 @@ static bool escribir(int id, uint16_t reg, uint16_t valor){
 static void task_bus(void *pvParam){
 	uint16_t regs[ROBOT_REGS];			// lectura nueva
 	uint8_t fallos[ROBOTS] = {0};		// consultas fallidas seguidas
-	uint8_t cantidad[ROBOTS] = {ROBOT_REGS, ROBOT_REGS};	// registros que se le leen a cada uno
-	int64_t reprueba[ROBOTS] = {0};		// ultima vez que se probo con el mapa completo (us)
 	int64_t ultima[ROBOTS] = {0};		// ultima consulta (us)
 	escritura_t e;						// pedido de escritura
 	mb_res_t r;							// resultado de la lectura
@@ -198,25 +194,7 @@ static void task_bus(void *pvParam){
 			}
 			ultima[i] = ahora;
 			memset(regs, 0, sizeof(regs));
-			if(cantidad[i] == ROBOT_REGS_MIN && ahora - reprueba[i] >= MB_REPRUEBA_US){
-				// Puede ser uno nuestro que fallo un rato (ruido, reinicio): se prueba con 64.
-				reprueba[i] = ahora;
-				if(leer(i + 1, 0, ROBOT_REGS, regs) == MB_OK){
-					cantidad[i] = ROBOT_REGS;
-					ESP_LOGI(TAG, "Robot %d: mapa completo (40001..40064)", i + 1);
-				}
-				memset(regs, 0, sizeof(regs));
-			}
-			r = leer(i + 1, 0, cantidad[i], regs);
-			if(r != MB_OK && cantidad[i] == ROBOT_REGS){
-				// Robot que solo tiene el acuerdo (HoldingRegisters[32]): puede contestar con
-				// excepcion o no contestar a un pedido de 64. Se prueba con 24 y se recuerda.
-				r = leer(i + 1, 0, ROBOT_REGS_MIN, regs);
-				if(r == MB_OK){
-					cantidad[i] = ROBOT_REGS_MIN;
-					ESP_LOGI(TAG, "Robot %d: solo registros del acuerdo (40001..40024)", i + 1);
-				}
-			}
+			r = leer(i + 1, 0, ROBOT_REGS, regs);
 			xSemaphoreTake(accesoDatos, portMAX_DELAY);
 			if(r == MB_OK){
 				if(!robots[i].online){
@@ -224,11 +202,10 @@ static void task_bus(void *pvParam){
 				}
 				memcpy(robots[i].reg, regs, sizeof(regs));
 				robots[i].online = true;
-				robots[i].n = cantidad[i];
+				robots[i].n = ROBOT_REGS;
 				fallos[i] = 0;
 			}else if(fallos[i] < 255 && ++fallos[i] == CONFIG_GW_MB_FALLOS_OFFLINE){
 				robots[i].online = false;
-				cantidad[i] = ROBOT_REGS;	// al volver se prueba de nuevo con el mapa completo
 				ESP_LOGW(TAG, "Robot %d sin respuesta", i + 1);
 			}
 			xSemaphoreGive(accesoDatos);

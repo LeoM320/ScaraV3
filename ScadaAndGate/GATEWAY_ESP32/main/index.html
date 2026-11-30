@@ -11,140 +11,158 @@
   El modo inicial sale de "fuente" en /api/estado (gateway -> HMI, scada -> SCADA) y el boton
   "Modo" lo cambia. Sin librerias externas: el AP no tiene internet.
 
+  Con los robots solo se usa el mapa del acuerdo (versionDefinitivaModbus.pdf, 40001..40024), el
+  mismo en los dos: la pagina no sabe de quien es cada robot y cualquiera puede ser maestro o
+  esclavo. Cada robot informa y recibe posiciones en SUS ejes (mm x10, origen en el hombro); la
+  pagina sabe donde esta cada base (boton "Vista") y pasa al sistema comun (0,0 en el punto de
+  intercambio) para dibujar y para lo que se escribe a mano.
+
   API (igual en el ESP32 y en el servidor Node):
-  GET  /api/estado                -> {"fuente","r":[{"online","n","reg":[64 registros crudos]}, ...]}  (n = 24: robot que solo cumple el acuerdo)
-  POST /api/escribir?r=&reg=&v=   -> escribe un registro (40001..40064) de un robot
-  POST /api/consola  c=<linea>    -> linea de consola a nuestro STM32
-  GET  /api/log?desde=n           -> salida de la consola (X-Log-Total = proxima posicion)
+  GET  /api/estado                -> {"fuente","r":[{"online","n","reg":[24 registros crudos]}, ...]}
+  POST /api/escribir?r=&reg=&v=   -> escribe un registro (40001..40024) de un robot
+  GET/POST /api/vista             -> configuracion del dibujo (JSON, la comparten todos)
   GET/POST /api/wifi, GET /api/wifi/redes
 -->
 <style>
-:root{--bg:#10151c;--card:#1a222d;--bd:#2c3846;--tx:#e6edf3;--mut:#8b98a8;--ok:#3fb950;--warn:#d29922;--err:#f85149;--acc:#58a6ff}
+/* Paleta de tablero industrial (30/11/2026): azul pizarra, acento cian; R1 cian, R2 violeta. */
+:root{--bg:#0a121c;--card:#111c2a;--card2:#16243a;--bd:#22344b;--tx:#d9e6f2;--mut:#7d93ab;
+  --ok:#2fbf71;--warn:#e6b422;--err:#e5484d;--acc:#1fb6c9;--r1:#1fb6c9;--r2:#a78bfa}
 *{box-sizing:border-box}
-body{margin:0;padding:8px;background:var(--bg);color:var(--tx);font:14px system-ui,sans-serif;display:flex;flex-direction:column;gap:8px;min-height:100vh}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:8px 12px}
+html,body{height:100%}
+body{margin:0;padding:6px;background:var(--bg);color:var(--tx);font:13px system-ui,"Segoe UI",sans-serif;
+  display:grid;grid-template-rows:auto minmax(0,1fr);gap:6px;height:100vh;overflow:hidden}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:6px;padding:6px 10px}
 .mut{color:var(--mut)}.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}
-button,select,input{background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:6px 10px;font:inherit}
-button{background:var(--card);cursor:pointer}
+button,select,input{background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:4px;padding:4px 8px;font:inherit}
+button{background:var(--card2);cursor:pointer}
+button:hover{border-color:var(--acc)}
 button:disabled{opacity:.4;cursor:not-allowed}
-input[type=number]{width:80px}
-.em{background:#8b1a1a;border-color:var(--err);font-weight:bold}
-/* Encabezado */
-header{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-header h1{font-size:18px;margin:0 8px 0 0}
-#modo{font-weight:bold}
+input[type=number]{width:70px}
+.ini{background:#0f3d2a;border-color:var(--ok);font-weight:600}
+.det{background:#4a1416;border-color:var(--err);font-weight:600}
+/* Barra de arriba: titulo, modo, ciclo e indicadores en una sola fila. */
+header{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+header h1{font-size:16px;margin:0;letter-spacing:.08em;color:var(--acc)}
+#modo{font-weight:700;font-size:11px;letter-spacing:.1em;padding:2px 8px;border-radius:4px;border:1px solid var(--acc);color:var(--acc)}
 .sp{flex:1}
-/* Indicadores */
-.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
-.kpi .card{text-align:center}
-.kpi small{color:var(--mut)}
-.kpi b{display:block;font-size:20px}
-/* Vista y robots */
-.main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:8px}
-.robots{display:flex;flex-direction:column;gap:8px}
-svg{width:100%;height:auto;display:block}
-.v-txt{fill:var(--mut);font-size:16px}
-h3{margin:0 0 4px;font-size:15px}
-h4{margin:6px 0 2px;font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
-.f{display:flex;justify-content:space-between;gap:6px}
-.led{display:inline-block;width:9px;height:9px;border-radius:50%;margin:0 3px 0 8px;background:#30363d}
-.led.on{background:var(--warn)}.led.bad{background:var(--err)}.led.good{background:var(--ok)}
-details summary{cursor:pointer;color:var(--acc);margin-top:6px}
-/* Control (solo HMI) */
+.kpi{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline}
+.kpi span small{color:var(--mut);margin-right:4px}
+.kpi b{font-size:14px}
 .hmi{display:none}
 body.m-hmi .hmi{display:flex}
-body.m-hmi .hmi.blk{display:block}
-.ctl{flex-wrap:wrap;gap:8px;align-items:flex-start}
-fieldset{border:1px solid var(--bd);border-radius:6px;padding:6px 10px;margin:0;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-legend{color:var(--mut);font-size:12px;padding:0 4px}
-#log{height:160px;margin:6px 0 0;overflow:auto;background:var(--bg);border:1px solid var(--bd);border-radius:6px;padding:4px 6px;font:12px ui-monospace,Consolas,monospace;white-space:pre-wrap}
-#clin{flex:1;min-width:160px}
-/* Dialogo WiFi */
-dialog{background:var(--card);color:var(--tx);border:1px solid var(--bd);border-radius:8px;width:min(420px,94vw);padding:14px 16px}
-dialog::backdrop{background:#0008}
+.gctl{gap:6px;align-items:center}
+/* Cuerpo: dibujo a la izquierda (todo el alto), panel a la derecha. */
+.main{display:grid;grid-template-columns:minmax(0,1fr) 470px;gap:6px;min-height:0}
+.vis{display:flex;min-height:0;padding:4px}
+svg{width:100%;height:100%;display:block}
+.v-txt{fill:var(--mut);font-size:16px}
+.panel{display:flex;flex-direction:column;gap:6px;min-height:0;overflow:auto}
+.robots{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.robots .card{font-size:12px;line-height:1.35}
+/* SCADA (sin controles): las tarjetas una arriba de la otra, columna mas angosta. */
+body:not(.m-hmi) .main{grid-template-columns:minmax(0,1fr) 360px}
+body:not(.m-hmi) .robots{grid-template-columns:1fr}
+.vis{position:relative}
+#vcur{position:absolute;top:8px;left:12px;padding:2px 8px;border-radius:4px;background:#0a121ccc;
+  border:1px solid var(--bd);font:12px ui-monospace,Consolas,monospace;color:var(--tx);pointer-events:none;display:none}
+h3{margin:0 0 3px;font-size:13px}
+.f{display:flex;justify-content:space-between;gap:6px}
+.f span:last-child{text-align:right}
+.ctl{flex-direction:column;gap:5px}
+fieldset{border:1px solid var(--bd);border-radius:4px;padding:3px 8px 5px;margin:0;display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+legend{color:var(--mut);font-size:11px;padding:0 4px}
+#al{font-size:12px}
+dialog{background:var(--card);color:var(--tx);border:1px solid var(--bd);border-radius:6px;width:min(420px,94vw);padding:14px 16px}
+dialog::backdrop{background:#000a}
 dialog h3{margin:0 0 8px}
 dialog label{display:block;margin:8px 0 2px;color:var(--mut);font-size:12px}
 dialog input{width:100%}
 dialog .bot{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
-/* Celulares: una sola columna y botones mas grandes */
+/* Vista: panel sin modal encima de la columna derecha; el dibujo queda a la vista y se actualiza
+   mientras se cambian los valores (vista previa hasta Guardar). La posicion la pone el JS. */
+#dv{position:fixed;margin:0;z-index:10;overflow:auto;width:auto;box-shadow:-6px 0 18px #0008}
+/* Pantallas angostas (celular): una columna y se deja scrollear. */
 @media (max-width:900px){
+  body{height:auto;overflow:auto;display:flex;flex-direction:column}
   .main{grid-template-columns:1fr}
-  button{padding:10px 14px}
-  fieldset{width:100%}
+  .vis{height:60vh}
+  .robots{grid-template-columns:1fr}
+  button{padding:8px 12px}
 }
 </style>
 </head>
-<body>
+<body class="m-hmi">
+<!-- El ESP sirve la HMI (control). El servidor SCADA (node) saca la clase m-hmi y queda en solo visualizacion. -->
 
 <header class="card">
   <h1>SCARA</h1>
-  <button id="modo" title="Cambiar entre HMI (control) y SCADA (solo visualización)">Modo: -</button>
+  <span id="modo">HMI</span>
   <span id="con" class="mut">Conectando…</span>
+  <!-- Mando general (solo HMI): 40006 inicio_ciclo al maestro, que se lo pasa al esclavo por CAN -->
+  <span class="hmi gctl">
+    <button id="bi" class="ini" title="40006 = 1 en el maestro; el esclavo arranca cuando el maestro se lo manda por CAN">Iniciar ciclo</button>
+    <button id="bd" class="det" title="40006 = 0 en el maestro (también rearma después de una falla); el esclavo para con él">Detener</button>
+    <span id="gmsg" class="mut"></span>
+  </span>
   <span class="sp"></span>
+  <!-- Indicadores generales -->
+  <span class="kpi">
+    <span><small>R1</small><b id="k1">-</b></span>
+    <span><small>R2</small><b id="k2">-</b></span>
+    <span><small>Roles</small><b id="kr">-</b></span>
+    <span><small>Zona I</small><b id="kz">-</b></span>
+    <span><small>Pieza</small><b id="kp">-</b></span>
+    <span><small>Sync</small><b id="kc">-</b></span>
+  </span>
+  <button id="bvc" class="hmi" title="Área y ubicación de cada robot respecto del 0,0 (solo para el dibujo)">Vista</button>
   <button id="bw" class="hmi">WiFi: -</button>
 </header>
 
-<!-- Indicadores generales -->
-<div class="kpi">
-  <div class="card"><small>Robot 1</small><b id="k1">-</b></div>
-  <div class="card"><small>Robot 2</small><b id="k2">-</b></div>
-  <div class="card"><small>Piezas (R1 + R2)</small><b id="kp">-</b></div>
-  <div class="card"><small>Zona intermedia</small><b id="kz">-</b></div>
-  <div class="card"><small>Enlace CAN</small><b id="kc">-</b></div>
-  <div class="card"><small>Velocidad</small><b id="kv">-</b></div>
-</div>
-
-<!-- Mando general (solo HMI) -->
-<div class="card hmi ctl">
-  <button id="bi">Iniciar ciclo</button>
-  <button id="bd">Detener / rearmar</button>
-  <button id="be" class="em">EMERGENCIA</button>
-  <fieldset><legend>Velocidad de los dos</legend>
-    <input id="vel" type="range" min="1" max="100" value="50"><b id="velv">50 %</b>
-  </fieldset>
-  <span id="gmsg" class="mut"></span>
-</div>
-
 <div class="main">
-  <div class="card">
-    <!-- Vista superior. Mundo en mm, y hacia arriba (por eso scale(1,-1)). -->
-    <svg viewBox="-700 -330 1400 560" preserveAspectRatio="xMidYMid meet">
-      <g transform="scale(1,-1)"><g id="vista"></g></g>
-      <text id="t1" class="v-txt" x="-300" y="170" text-anchor="middle">R1</text>
-      <text id="t2" class="v-txt" x="300" y="170" text-anchor="middle">R2</text>
-    </svg>
+  <div class="card vis">
+    <svg id="svista" viewBox="-60 -60 1520 1120" preserveAspectRatio="xMidYMid meet">
+      <defs><marker id="flecha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="#e6b422"/></marker></defs>
+      <g id="vista"></g></svg>
+    <div id="vcur"></div>
   </div>
-  <div class="robots"><div class="card" id="c1"></div><div class="card" id="c2"></div></div>
-</div>
 
-<!-- Control por robot y consola (solo HMI) -->
-<div class="card hmi ctl">
-  <fieldset><legend>Robot</legend>
-    <select id="cr"><option value="1">1</option><option value="2">2</option></select>
-    <select id="crol" title="Rol CAN (40001)"><option value="0">solo</option><option value="1">maestro</option><option value="2">esclavo</option></select>
-    <button id="brol">Fijar rol</button>
-  </fieldset>
-  <fieldset><legend>Homing</legend>
-    <button data-a="4">Brazo</button><button data-a="5">Extremo</button>
-  </fieldset>
-  <fieldset><legend>Punto (mm)</legend>
-    X <input id="cx" type="number" step="0.1"> Y <input id="cy" type="number" step="0.1">
-    <button data-a="1">Ir</button><button data-a="2">Guardar A</button><button data-a="3">Guardar B</button>
-  </fieldset>
-  <span id="cmsg" class="mut"></span>
-</div>
+  <div class="panel">
+    <div class="robots"><div class="card" id="c1"></div><div class="card" id="c2"></div></div>
 
-<div class="card hmi blk">
-  <h3>Consola de nuestro robot <span class="mut">(UART directa, depuración)</span></h3>
-  <div class="ctl" style="display:flex">
-    <input id="clin" maxlength="60" placeholder="ej. pos, ciclo, sensores, mot homing" autocomplete="off">
-    <button id="cen">Enviar</button>
-    <button data-c="pos">pos</button><button data-c="ciclo">ciclo</button><button data-c="fin">fin</button>
+    <!-- Control por robot (solo HMI): 40001 rol; 40007/40008 CMD_X/CMD_Y + 40009 CMD_ACCION -->
+    <div class="card hmi ctl">
+      <fieldset><legend>Robot elegido</legend>
+        <select id="cr"><option value="1">1</option><option value="2">2</option></select>
+        <select id="crol" title="robot_role (40001)"><option value="1">maestro</option><option value="2">esclavo</option></select>
+        <button id="brol">Fijar rol</button>
+        <span class="sp"></span>
+        <button id="bpa" title="Puntos con la punta: llevá la garra al lugar y tocá. CMD = posición real de la punta (40020/40021, ejes del robot) y CMD_ACCION = 2. No depende de la base de Vista">A = punta</button>
+        <button id="bpb" title="Puntos con la punta: llevá la garra al lugar y tocá. CMD = posición real de la punta (40020/40021, ejes del robot) y CMD_ACCION = 3. No depende de la base de Vista">B = punta</button>
+      </fieldset>
+      <fieldset><legend>Coordenada global (mm, 0,0 en el intercambio; vacía: Grabar A/B toma la punta)</legend>
+        X <input id="cx" type="number" step="1"> Y <input id="cy" type="number" step="1">
+        <button data-a="1" title="CMD_ACCION = 1: mover la punta a (X, Y)">Ir</button>
+        <button data-a="2" title="CMD_ACCION = 2: grabar (X, Y) como punto A, donde toma. Con X e Y vacíos graba la punta actual">Grabar A</button>
+        <button data-a="3" title="CMD_ACCION = 3: grabar (X, Y) como punto B, donde deja. Con X e Y vacíos graba la punta actual">Grabar B</button>
+      </fieldset>
+      <fieldset><legend>Búsqueda de la caja (40015 modo, 40014 radio; robot elegido)</legend>
+        <select id="mbusca" title="40015 en el robot elegido: puntual = va a A y toma ahí; rastreo = recorre el radio alrededor de A con tof1 y toma en el centro de la caja">
+          <option value="0">puntual (va al punto)</option><option value="1">rastreo (revisa el radio)</option></select>
+        <button id="bmb" title="40015 en el robot elegido. Conserva el radio. Vale desde la próxima toma">Fijar modo</button>
+        radio <input id="rbusca" type="number" min="20" max="150" step="5"> mm
+        <button id="brb" title="40014 en el robot elegido: radio alrededor de A que revisa el rastreo (20 a 150). No cambia el modo. Vale desde la próxima toma">Fijar</button>
+      </fieldset>
+      <fieldset><legend>Zona de interlock (40013, en los dos robots)</legend>
+        radio <input id="rzona" type="number" min="50" max="2550" step="10"> mm
+        <button id="brz" title="40013 en los dos robots en línea (tienen que ver la misma zona). No con el ciclo en marcha">Fijar en los dos</button>
+      </fieldset>
+      <span id="cmsg" class="mut"></span>
+    </div>
+
+    <div class="card" id="al"></div>
   </div>
-  <pre id="log"></pre>
 </div>
-
-<div class="card" id="al"></div>
 
 <dialog id="dw">
   <h3>Red WiFi del ESP32</h3>
@@ -161,49 +179,87 @@ dialog .bot{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   </form>
 </dialog>
 
+<dialog id="dv">
+  <h3>Gemelos digitales</h3>
+  <div class="mut" style="font-size:12px">El punto de intercambio (0,0 del sistema común) queda en el centro del
+    área, con X a la derecha e Y hacia arriba. Cada robot informa su punta en sus propios ejes; la base de
+    acá lo ubica en la mesa. Medí con cinta dónde está el eje del hombro de cada uno respecto de la marca
+    del intercambio y hacia dónde apunta su +X. Para verificar: "Ir" al 0,0 tiene que dejar la punta sobre
+    la marca.</div>
+  <form id="fv">
+    <label>Área: ancho / alto (mm)</label>
+    <div style="display:flex;gap:6px"><input id="v_w" type="number"><input id="v_h" type="number"></div>
+    <div id="vrob"></div>
+    <div style="margin-top:8px"><button type="button" id="vint" title="Corre cada base (sin cambiar su giro) para que su punto de intercambio (B del maestro, A del esclavo, o si no está grabado desde esta página, su punta actual) caiga en el 0,0">Hacer coincidir los intercambios</button></div>
+    <div id="vmsg" class="mut" style="margin-top:6px;font-size:12px"></div>
+    <div class="bot"><button type="button" id="vdef">De fábrica</button><button type="button" id="vcer">Cerrar</button><button type="submit">Guardar</button></div>
+  </form>
+</dialog>
+
 <script>
 'use strict';
 /* ================================================================== CONFIGURACION */
-// La vista esta en el SISTEMA COMUN del acuerdo (origen en el centro de la zona I, mm). Las
-// posiciones y puntos que llegan por Modbus ya vienen en ese sistema. La base de cada robot
-// nuestro la manda el robot (40025..40027, "config base"); si esta en 0 se usa la de aca.
-var L1 = 200, L2 = 200;
-var BASE = [{x: -300, y: -140, c: '#f0883e'}, {x: 300, y: -140, c: '#3fb950'}];
+var COL = ['#1fb6c9', '#a78bfa'], EJES = '#e6b422', COMUN = '#7d93ab';	// brazos; ejes de cada base; sistema comun
+var RADIO_ZONA = 150;		// radio de la zona intermedia si ningun robot informa el suyo (40013) [mm]
+var L1 = 200, L2 = 200;		// eslabones de fabrica [mm]; cada robot tiene los suyos en la vista (l1, l2)
+// Vista (boton "Vista", guardada en el servidor y la misma para todos): area [mm] y, por robot,
+// su base respecto del 0,0 [mm], hacia donde apunta su +X (grados desde el +X comun,
+// antihorario) y si su +Y queda 90 grados antihorario de su +X; l1/l2 sus eslabones [mm] e inv si
+// el codo se dibuja del otro lado (el brazo sale de X/Y y hay dos posturas). pts: los A y B que se grabaron
+// desde esta pagina (el acuerdo no los deja leer), en mm de los ejes de cada robot.
+var VISTA_FAB = {w: 1400, h: 1000,
+  r: [{x: -300, y: 0, giro: 0, yAnti: true, l1: L1, l2: L2, inv: false}, {x: 300, y: 0, giro: 180, yAnti: true, l1: L1, l2: L2, inv: false}],
+  pts: [{}, {}]};
+var vista = JSON.parse(JSON.stringify(VISTA_FAB));
+function copia(o) { return JSON.parse(JSON.stringify(o)); }
+/** Completa una vista leida (o de un formato viejo) con lo de fabrica. */
+function normalizar(v) {
+  var n = copia(VISTA_FAB);
+  if (v && v.w && v.h) { n.w = v.w; n.h = v.h; }
+  var num = function (x) { return typeof x == 'number' && isFinite(x); };
+  if (v && v.r && v.r.length == 2 && v.r.every(function (e) { return e && num(e.x) && num(e.y) && num(e.giro); })) {
+    n.r = v.r.map(function (e) {
+      return {x: e.x, y: e.y, giro: e.giro, yAnti: e.yAnti !== false,
+        l1: num(e.l1) && e.l1 > 0 ? e.l1 : L1, l2: num(e.l2) && e.l2 > 0 ? e.l2 : L2, inv: e.inv === true};
+    });
+  }
+  if (v && v.pts && v.pts.length == 2) n.pts = v.pts.map(function (p) { return p && typeof p == 'object' ? p : {}; });
+  return n;
+}
+/** Trae la vista guardada en el servidor (ESP32 o SCADA). */
+function leerVista() {
+  fetch('/api/vista', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (v) {
+    v = normalizar(v);
+    if ($('dv').open) return;		/* vista previa en edicion: se lee al cerrar */
+    if (JSON.stringify(v) != JSON.stringify(vista)) { vista = v; dibujar(); }
+  }).catch(function () {});
+}
+function guardarVista(v) {
+  return fetch('/api/vista', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(v)}).then(function (x) {
+    if (!x.ok) return x.text().then(function (t) { throw new Error(t || 'error ' + x.status); });
+    vista = v; dibujar();
+  });
+}
 
 /* ============================================================ MAPA DE REGISTROS */
-// Offset de cada registro (registro = offset + 40001). Igual que Src/registros.h del STM32.
-// 0..23 son los del acuerdo entre grupos; desde 24 son solo nuestros.
-var R = {ROL: 0, ERROR: 1, PIEZA: 2, ZONA: 3, SYNC_CAN: 4, PIEZAS: 5, PA: 6, PB: 7, EN_CICLO: 8, LARGO: 9,
-  VH: 10, VC: 11, CAT1: 12, CAT2: 13, CAT3: 14, CAT: 15, VUELTA: 16,
-  X: 19, Y: 20, HOMBRO: 21, CODO: 22, ERRXY: 23,
-  BX: 24, BY: 25, BG: 26, CAN: 28, SYNC: 29, CMD_X: 30, CMD_Y: 31, ACCION: 32, CICLO: 33,
-  EMERG: 34, VEL: 35, ESTADO: 36, PASO: 37, Z: 38, GIRO: 39, S: 40};
-var REG_CMD_X = 40031, REG_CMD_Y = 40032, REG_ACCION = 40033, REG_CICLO = 40034, REG_EMERG = 40035, REG_VEL = 40036;
-var ESTADO = ['-', 'Manual', 'Ciclo', 'Falla', 'Emergencia'], ECLS = ['mut', 'warn', 'ok', 'err', 'err'];
-var PASO = ['-', 'subiendo', 'esperando al otro', 'confirmando interlock', 'yendo', 'toma: cerrar garra',
-  'toma: bajar', 'toma: girar al inicio', 'toma: barrido', 'toma: abrir garra', 'toma: orientar',
-  'toma: bajar a la pieza', 'toma: cerrar sobre la pieza', 'dejado: bajar', 'dejado: soltar'];
-var ROL = ['solo', 'maestro', 'esclavo'], SYNC = {0: '-', 1: 'lleva pieza / espera en I', 2: 'disponible', 3: 'retirada'};
-var ERROR = ['OK', 'emergencia', 'falla'];
-var IMAN = ['no responde', 'NO', 'DÉBIL', 'OK', 'FUERTE'];
-var PARADA = ['-', 'final axial', 'final de giro', 'motor A sin pulsos', 'motor B sin pulsos', '-', 'fondo'];
+// versionDefinitivaModbus.pdf: offset = registro - 40001.
+var R = {ROL: 0, ERROR: 1, PIEZA: 2, ZONA: 3, SYNC_CAN: 4, INICIO: 5, CMD_X: 6, CMD_Y: 7, ACCION: 8, LARGO: 9,
+  VH: 10, VC: 11, RZ: 12, RB: 13, RM: 14, X: 19, Y: 20, HOMBRO: 21, CODO: 22, ERRXY: 23};
+// 40013 y 40014 son "Libre" en el acuerdo: los usan solo nuestros robots (radio de la zona de
+// interlock y de la busqueda de la caja alrededor de A, en mm). Un robot que no los tiene lee 0.
+var REG_ROL = 40001, REG_INICIO = 40006, REG_CMD_X = 40007, REG_CMD_Y = 40008, REG_ACCION = 40009;
+var REG_RADIO_ZONA = 40013, REG_RADIO_BUSCA = 40014, REG_MODO_BUSCA = 40015;
+var ROL = {1: 'maestro', 2: 'esclavo'}, ERROR = ['OK', 'emergencia', 'error pick & place'];
+var SYNC = {0: '-', 1: 'pieza en I', 2: 'disponible', 3: 'retirada'};
 
-/** Pasa los 64 registros crudos a un objeto con unidades. */
+/** Pasa los 24 registros crudos a un objeto con unidades. */
 function decodificar(q) {
-  var priv = !(q.n < 64), g = q.reg.slice();
-  if (!priv) {		/* robot del otro grupo: lo que no esta en el acuerdo no significa nada */
-    for (var i = 24; i < g.length; i++) g[i] = 0;
-  }
-  /* Punto del acuerdo: byte alto X, bajo Y, cm en int8 -> mm. */
-  var cm = function (b) { return (b > 127 ? b - 256 : b) * 10; };
-  var pt = function (i) { return [cm(g[i] >> 8), cm(g[i] & 255)]; };
+  var g = q.reg;
   var s = function (i) { return g[i] > 32767 ? g[i] - 65536 : g[i]; }, d = function (i) { return s(i) / 10; };
-  return {online: q.online, priv: priv, rol: g[R.ROL], error: g[R.ERROR], pieza: g[R.PIEZA], zona: g[R.ZONA],
-    syncCan: g[R.SYNC_CAN], ciclo: g[R.EN_CICLO], vh: g[R.VH], vc: g[R.VC], emerg: g[R.EMERG], vel: g[R.VEL],
-    estado: g[R.ESTADO], paso: g[R.PASO], z: d(R.Z), giro: d(R.GIRO), piezas: g[R.PIEZAS],
-    x: d(R.X), y: d(R.Y), q1: d(R.HOMBRO), q2: d(R.CODO), errxy: d(R.ERRXY),
-    a: pt(R.PA), b: pt(R.PB), base: [d(R.BX), d(R.BY), d(R.BG)], can: g[R.CAN], sync: g[R.SYNC],
-    vuelta: g[R.VUELTA] / 10, s: g.slice(R.S), raw: g};
+  return {online: q.online, rol: g[R.ROL], error: g[R.ERROR], pieza: g[R.PIEZA], zona: g[R.ZONA],
+    syncCan: g[R.SYNC_CAN], inicio: g[R.INICIO], largo: g[R.LARGO], vh: g[R.VH], vc: g[R.VC],
+    rz: g[R.RZ], rb: g[R.RB], rastreo: g[R.RM] == 1,
+    x: d(R.X), y: d(R.Y), q1: d(R.HOMBRO), q2: d(R.CODO), errxy: d(R.ERRXY)};
 }
 
 /* ======================================================================== VISTA */
@@ -213,111 +269,217 @@ var NS = 'http://www.w3.org/2000/svg', estado = null, robots = [], fallos = 0, m
 function el(t, a) { var e = document.createElementNS(NS, t); for (var k in a) e.setAttribute(k, a[k]); $('vista').appendChild(e); return e; }
 function rad(g) { return g * Math.PI / 180; }
 function fila(a, b) { return '<div class="f"><span class="mut">' + a + '</span><span>' + b + '</span></div>'; }
-function led(on, t, cls) { return '<span class="led ' + (on ? (cls || 'on') : '') + '"></span>' + t; }
 function txt(t) { var e = document.createElement('div'); e.textContent = t; return e.innerHTML; }
 
-/** Dibuja los dos brazos y sus puntos A y B (la zona intermedia es el B del maestro). */
-function dibujar() {
-  $('vista').textContent = '';
-  robots.forEach(function (q, i) {
-    var col = q.online ? BASE[i].c : '#6e7681';
-    [['A', q.a], ['B', q.b]].forEach(function (p) {
-      if (!q.online) return;
-      var px = p[1][0], py = p[1][1];
-      el('rect', {x: px - 20, y: py - 20, width: 40, height: 40, fill: 'none', stroke: col, 'stroke-dasharray': '6 4'});
-      el('text', {x: px, y: -py + 36, class: 'v-txt', 'text-anchor': 'middle', transform: 'scale(1,-1)'}).textContent = p[0] + (i + 1);
-    });
-    if (!q.online) return;
-    if (!q.priv) {		/* del otro grupo no se sabe la base: solo la punta */
-      el('circle', {cx: q.x, cy: q.y, r: 12, fill: 'none', stroke: col, 'stroke-width': 4});
-      if (q.pieza) el('circle', {cx: q.x, cy: q.y, r: 8, fill: '#58a6ff'});
-      return;
+/** Pasa un punto del sistema c (mm) al area (mm, Y hacia abajo). */
+function alArea(c, p) {
+  var a = rad(c.ang), b = rad(c.ang + (c.yAnti ? 90 : -90));
+  return [c.x + p[0] * Math.cos(a) + p[1] * Math.cos(b), c.y - p[0] * Math.sin(a) - p[1] * Math.sin(b)];
+}
+/** Sistema comun en el area: el 0,0 en el centro, X a la derecha, Y hacia arriba. */
+function comun() { return {x: vista.w / 2, y: vista.h / 2, ang: 0, yAnti: true}; }
+/** Versores de los ejes del robot i en el sistema comun: [ex, ey]. */
+function versores(i) {
+  var e = vista.r[i], g = rad(e.giro), ex = [Math.cos(g), Math.sin(g)];
+  return [ex, e.yAnti ? [-ex[1], ex[0]] : [ex[1], -ex[0]]];
+}
+/** Punto de los ejes del robot i al sistema comun [mm]. */
+function aComun(i, p) {
+  var e = vista.r[i], v = versores(i);
+  return [e.x + v[0][0] * p[0] + v[1][0] * p[1], e.y + v[0][1] * p[0] + v[1][1] * p[1]];
+}
+/** Punto del sistema comun a los ejes del robot i [mm] (inversa de aComun). */
+function aRobot(i, p) {
+  var e = vista.r[i], v = versores(i), d = [p[0] - e.x, p[1] - e.y];
+  return [d[0] * v[0][0] + d[1] * v[0][1], d[0] * v[1][0] + d[1] * v[1][1]];
+}
+/** Sistema del robot i en el area (para alArea), con su base de la vista. */
+function marco(i) {
+  var e = vista.r[i], o = alArea(comun(), [e.x, e.y]);
+  return {x: o[0], y: o[1], ang: e.giro, yAnti: e.yAnti};
+}
+/** Robot que esta en la zona intermedia (40004): indice, o -1 si ninguno; 2 si los dos. */
+function duenoZona() {
+  var z = robots.map(function (q, i) { return q.online && q.zona ? i : -1; }).filter(function (i) { return i >= 0; });
+  return z.length > 1 ? 2 : z.length ? z[0] : -1;
+}
+
+/** Radio de la zona de interlock: el que informa el maestro (40013), si no el otro, si no RADIO_ZONA. */
+function radioZona() {
+  var r = robots.filter(function (q) { return q.online && q.rz > 0; })
+    .sort(function (a, b) { return (a.rol == 1 ? 0 : 1) - (b.rol == 1 ? 0 : 1); });
+  return r.length ? r[0].rz : RADIO_ZONA;
+}
+
+/**
+ * Grilla del sistema global (0,0 en el centro del area): lineas cada GRILLA_MM, marcas cortas
+ * cada GRILLA_MM / 2 sobre las lineas y la cota en mm afuera del area (abajo X, izquierda Y).
+ */
+var GRILLA_MM = 100;
+function grilla(w, h) {
+  var cx = w / 2, cy = h / 2, m = GRILLA_MM / 2, k, x, y, g;
+  for (k = Math.ceil(-cx / m); k * m <= cx; k++) {
+    x = cx + k * m;
+    if (k % 2 == 0) {
+      g = k * m;
+      el('line', {x1: x, y1: 0, x2: x, y2: h, stroke: '#1a2a3e', 'stroke-width': g == 0 ? 2.5 : 1.5});
+      el('text', {x: x, y: h + 22, fill: '#4f6782', 'font-size': 14, 'text-anchor': 'middle'}).textContent = g;
     }
-    var hay = q.base[0] || q.base[1] || q.base[2];
-    var b = hay ? {x: q.base[0], y: q.base[1]} : BASE[i], g0 = hay ? q.base[2] : 0;
-    var x1 = b.x + L1 * Math.cos(rad(g0 + q.q1)), y1 = b.y + L1 * Math.sin(rad(g0 + q.q1));
-    var x2 = x1 + L2 * Math.cos(rad(g0 + q.q1 + q.q2)), y2 = y1 + L2 * Math.sin(rad(g0 + q.q1 + q.q2));
-    el('line', {x1: b.x, y1: b.y, x2: x1, y2: y1, stroke: col, 'stroke-width': 16, 'stroke-linecap': 'round'});
-    el('line', {x1: x1, y1: y1, x2: x2, y2: y2, stroke: col, 'stroke-width': 12, 'stroke-linecap': 'round'});
-    el('circle', {cx: b.x, cy: b.y, r: 14, fill: '#10151c', stroke: col, 'stroke-width': 4});
-    el('circle', {cx: x1, cy: y1, r: 8, fill: '#10151c', stroke: col, 'stroke-width': 3});
-    if (q.pieza) el('circle', {cx: x2, cy: y2, r: 10, fill: '#58a6ff'});
+  }
+  for (k = Math.ceil(-cy / m); k * m <= cy; k++) {
+    y = cy + k * m;
+    if (k % 2 == 0) {
+      g = -k * m;
+      el('line', {x1: 0, y1: y, x2: w, y2: y, stroke: '#1a2a3e', 'stroke-width': g == 0 ? 2.5 : 1.5});
+      el('text', {x: -8, y: y + 5, fill: '#4f6782', 'font-size': 14, 'text-anchor': 'end'}).textContent = g;
+    }
+  }
+  /* Marcas de 50: cruces cortas en los cruces de 50 que no son de la grilla de 100. */
+  var d = '';
+  for (var i = Math.ceil(-cx / m); i * m <= cx; i++) {
+    for (var j = Math.ceil(-cy / m); j * m <= cy; j++) {
+      if (i % 2 == 0 && j % 2 == 0) continue;
+      x = cx + i * m; y = cy + j * m;
+      d += 'M' + (x - 5) + ' ' + y + 'h10M' + x + ' ' + (y - 5) + 'v10';
+    }
+  }
+  el('path', {d: d, stroke: '#2a3f58', 'stroke-width': 1.5, fill: 'none'});
+}
+
+/** Coordenadas globales bajo el mouse (sistema comun: 0,0 en el intercambio, Y hacia arriba). */
+(function () {
+  var s = $('svista'), c = $('vcur');
+  s.addEventListener('mousemove', function (ev) {
+    var m = s.getScreenCTM();
+    if (!m) return;
+    var p = s.createSVGPoint();
+    p.x = ev.clientX; p.y = ev.clientY;
+    p = p.matrixTransform(m.inverse());
+    if (p.x < 0 || p.y < 0 || p.x > vista.w || p.y > vista.h) { c.style.display = 'none'; return; }
+    c.textContent = 'X ' + Math.round(p.x - vista.w / 2) + '  Y ' + Math.round(vista.h / 2 - p.y) + ' mm (global)';
+    c.style.display = 'block';
+  });
+  s.addEventListener('mouseleave', function () { c.style.display = 'none'; });
+})();
+
+/**
+ * Codo y punta del brazo en los ejes del robot, desde X/Y (40020/40021) y no desde los angulos,
+ * que el acuerdo no define (cero, sentido, codo relativo o absoluto). Con l1/l2 de la vista hay
+ * dos posturas para el mismo punto: se toma la del signo de theta2 (40023) y inv la da vuelta.
+ * Si X/Y queda fuera del alcance, el brazo se estira hacia el punto.
+ */
+function brazo(e, q) {
+  var l1 = e.l1 || L1, l2 = e.l2 || L2, r = Math.hypot(q.x, q.y), a = Math.atan2(q.y, q.x);
+  var rr = Math.min(Math.max(r, Math.abs(l1 - l2)), l1 + l2);
+  var c2 = (rr * rr - l1 * l1 - l2 * l2) / (2 * l1 * l2);
+  var s = (q.q2 < 0 ? -1 : 1) * (e.inv ? -1 : 1);
+  var t2 = s * Math.acos(Math.min(1, Math.max(-1, c2)));
+  var t1 = a - Math.atan2(l2 * Math.sin(t2), l1 + l2 * Math.cos(t2));
+  var c = [l1 * Math.cos(t1), l1 * Math.sin(t1)];
+  return [c, [c[0] + l2 * Math.cos(t1 + t2), c[1] + l2 * Math.sin(t1 + t2)]];
+}
+
+/** Dibuja el area, la zona intermedia, los brazos, los puntos A y B grabados y la busqueda alrededor de A. */
+function dibujar() {
+  var w = vista.w, h = vista.h;
+  $('svista').setAttribute('viewBox', '-60 -60 ' + (w + 120) + ' ' + (h + 120));
+  $('vista').textContent = '';
+  grilla(w, h);
+  el('rect', {x: 0, y: 0, width: w, height: h, fill: 'none', stroke: '#22344b', 'stroke-width': 3});
+  var I = comun(), G = function (p) { return alArea(I, p); }, gi = G([0, 0]), dz = duenoZona();
+  var cz = dz == 2 ? '#e5484d' : dz < 0 ? COMUN : COL[dz], rz = radioZona();
+  el('circle', {cx: gi[0], cy: gi[1], r: rz, fill: dz < 0 ? 'none' : cz, 'fill-opacity': 0.14,
+    stroke: cz, 'stroke-width': 3, 'stroke-dasharray': '10 6'});
+  [[G([90, 0]), G([112, 0]), 'X'], [G([0, 90]), G([0, 112]), 'Y']].forEach(function (e) {
+    el('line', {x1: gi[0], y1: gi[1], x2: e[0][0], y2: e[0][1], stroke: COMUN, 'stroke-width': 3});
+    el('text', {x: e[1][0], y: e[1][1] + 7, fill: COMUN, 'font-size': 20, 'text-anchor': 'middle'}).textContent = e[2];
+  });
+  el('circle', {cx: gi[0], cy: gi[1], r: 6, fill: COMUN});
+  el('text', {x: gi[0], y: gi[1] - rz - 10, class: 'v-txt', 'text-anchor': 'middle'}).textContent =
+    'Intercambio (0,0) · zona I (' + rz + ' mm) · ' + (dz == 2 ? '¡los dos adentro!' : dz < 0 ? 'libre' : 'R' + (dz + 1) + ' adentro');
+  robots.forEach(function (q, i) {
+    var c = marco(i), col = COL[i], P = function (p) { return alArea(c, p); };
+    var o = P([0, 0]), ex = P([110, 0]), ey = P([0, 110]), tx = P([135, 0]), ty = P([0, 135]);
+    [[ex, tx, 'x'], [ey, ty, 'y']].forEach(function (e) {
+      el('line', {x1: o[0], y1: o[1], x2: e[0][0], y2: e[0][1], stroke: EJES, 'stroke-width': 4, 'marker-end': 'url(#flecha)'});
+      el('text', {x: e[1][0], y: e[1][1] + 8, fill: EJES, 'font-size': 24, 'font-weight': 'bold', 'text-anchor': 'middle'}).textContent = e[2];
+    });
+    el('text', {x: o[0] - 22, y: o[1] + 40, class: 'v-txt', 'text-anchor': 'end'}).textContent = 'R' + (i + 1);
+    var pts = vista.pts[i] || {};
+    [['A', pts.a], ['B', pts.b]].forEach(function (p) {
+      if (!p[1]) return;
+      var t = P(p[1]);		/* ejes del robot */
+      el('rect', {x: t[0] - 20, y: t[1] - 20, width: 40, height: 40, fill: 'none', stroke: col, 'stroke-dasharray': '6 4'});
+      el('text', {x: t[0], y: t[1] + 38, class: 'v-txt', 'text-anchor': 'middle'}).textContent = p[0] + (i + 1);
+      /* Donde busca la caja (40014): circulo alrededor de A, en mm igual que el area. */
+      if (p[0] == 'A' && q.online && q.rastreo && q.rb > 0) el('circle', {cx: t[0], cy: t[1], r: q.rb, fill: 'none', stroke: col,
+        'stroke-width': 1.5, 'stroke-dasharray': '3 5', 'stroke-opacity': 0.7});
+    });
+    if (!q.online) return;		/* fuera de linea: no se sabe donde esta el brazo */
+    var b = brazo(vista.r[i], q), p1 = P(b[0]), p2 = P(b[1]), pt = P([q.x, q.y]);
+    el('line', {x1: o[0], y1: o[1], x2: p1[0], y2: p1[1], stroke: col, 'stroke-width': 16, 'stroke-linecap': 'round'});
+    el('line', {x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1], stroke: col, 'stroke-width': 12, 'stroke-linecap': 'round'});
+    el('circle', {cx: o[0], cy: o[1], r: 14, fill: '#0a121c', stroke: col, 'stroke-width': 4});
+    el('circle', {cx: p1[0], cy: p1[1], r: 8, fill: '#0a121c', stroke: col, 'stroke-width': 3});
+    /* Punta informada (40020/40021, ejes del robot): si no cae en la punta del brazo, X/Y esta fuera del alcance de l1/l2. */
+    el('circle', {cx: pt[0], cy: pt[1], r: 16, fill: 'none', stroke: '#d9e6f2', 'stroke-width': 2, 'stroke-dasharray': '4 3'});
+    if (q.pieza) el('circle', {cx: p2[0], cy: p2[1], r: 10, fill: '#2fbf71'});
   });
 }
 
-/** Bloque de sensores 40041..40064 (solo nuestro STM32 lo tiene). */
-function sensores(q) {
-  var s = q.s, e = s[13], f = s[0];
-  if (!s[18]) return '';      // segundos desde el arranque en 0: el robot no tiene el bloque
-  var tof = function (v) { return v == 65535 ? 'no responde' : v == 65534 ? 'sin medida' : v >= 8190 ? 'fuera de rango' : v + ' mm'; };
-  var enc = function (v, im) { return v == 65535 ? 'no responde' : v + ' (' + IMAN[im] + ')'; };
-  var i16 = function (v) { return v > 32767 ? v - 65536 : v; };
-  var a = function (v) { return (i16(v) / 10).toFixed(1); };
-  return '<details><summary>Sensores</summary>' +
-    '<h4>Finales</h4><div>' + led(f & 1, 'hombro') + led(f & 2, 'codo') + led(f & 8, 'axial') + led(f & 16, 'giro') + '</div>' +
-    '<div>' + led(f & 4, 'botón emerg.', 'bad') + led(f & 64, 'emerg. remota', 'bad') + led(f & 32, 'PCF8574', 'good') + '</div>' +
-    '<h4>Distancia</h4>' + fila('TOF1 / TOF2', tof(s[1]) + ' / ' + tof(s[2])) +
-    '<h4>Encoders</h4>' + fila('Hombro', enc(s[3], s[5] & 255)) + fila('Codo', enc(s[4], s[5] >> 8)) +
-    '<h4>Lazos</h4>' + fila('Hombro ' + (e & 8 ? 'ON' : 'off'), a(s[6]) + '° → ' + a(s[8]) + '°') +
-    fila('Codo ' + (e & 16 ? 'ON' : 'off'), a(s[7]) + '° → ' + a(s[9]) + '°') +
-    '<h4>Servos</h4>' + fila('Hombro / codo / garra', a(s[10]) + ' / ' + a(s[11]) + ' / ' + a(s[12])) +
-    '<h4>Extremo</h4>' + fila('Motor A / B', i16(s[14]) + ' / ' + i16(s[15]) + ' flancos' + (e & 512 ? ' (moviendo)' : '')) +
-    fila('Última parada', PARADA[s[16]] || s[16]) +
-    fila('Homing h / c / extremo', (s[17] & 15) + ' / ' + ((s[17] >> 4) & 15) + ' / ' + (s[17] >> 8)) +
-    '<h4>Enlace</h4>' + fila('Modbus ok / CRC mal', s[19] + ' / ' + s[20]) + fila('Encendido hace', s[18] + ' s') +
-    '</details>';
-}
+/** Texto de un punto grabado, o "-". */
+function textoPunto(p) { return p ? p[0] + ', ' + p[1] : '-'; }
 
-/** Tarjeta de un robot. */
+/** Tarjeta de un robot: los registros del acuerdo. */
 function tarjeta(i, q) {
   var est = !q.online ? '<span class="err">sin respuesta</span>' :
-    q.estado ? '<span class="' + ECLS[q.estado] + '">' + ESTADO[q.estado] + '</span>' :
     '<span class="' + (q.error ? 'err' : 'ok') + '">' + (ERROR[q.error] || q.error) + '</span>';
-  var otro = q.can >> 8;
-  $('c' + (i + 1)).innerHTML = '<h3 style="color:' + BASE[i].c + '">Robot ' + (i + 1) + ' <span class="mut">' + (ROL[q.rol] || q.rol) +
-    (q.priv ? '' : ' · solo acuerdo') + '</span></h3>' +
-    fila('Estado', est) + (q.paso ? fila('Paso', PASO[q.paso] || q.paso) : '') +
-    fila('X / Y', q.x.toFixed(1) + ' / ' + q.y.toFixed(1) + ' mm') +
+  var pts = vista.pts[i] || {}, gl = aComun(i, [q.x, q.y]);
+  $('c' + (i + 1)).innerHTML = '<h3 style="color:' + COL[i] + '">Robot ' + (i + 1) + ' <span class="mut">' + (q.online ? (ROL[q.rol] || 'rol ' + q.rol) : '') + '</span></h3>' +
+    fila('Estado (40002)', est) +
+    fila('Ciclo (40006)', q.inicio ? 'iniciado' : 'detenido') +
+    fila('X / Y (sus ejes)', q.x.toFixed(1) + ' / ' + q.y.toFixed(1) + ' mm') +
+    fila('X / Y (global)', gl[0].toFixed(1) + ' / ' + gl[1].toFixed(1) + ' mm') +
     fila('θ1 / θ2', q.q1.toFixed(1) + '° / ' + q.q2.toFixed(1) + '°') +
-    fila('Z / giro', q.z.toFixed(1) + ' mm / ' + q.giro.toFixed(0) + '°') +
+    fila('Error cartesiano', q.errxy.toFixed(1) + ' mm') +
     fila('Pieza / zona I', (q.pieza ? 'sí' : 'no') + ' / ' + (q.zona ? 'dentro' : 'fuera')) +
-    fila('Piezas movidas', q.piezas) +
-    fila('Velocidad / h / c', q.vel + ' % / ' + q.vh + ' % / ' + q.vc + ' %') +
-    fila('A / B (cm del acuerdo)', q.a.join(', ') + ' / ' + q.b.join(', ') + ' mm') +
-    (q.vuelta ? fila('Última vuelta', q.vuelta.toFixed(1) + ' s') : '') +
-    (q.priv ? fila('Base (sistema común)', q.base[0] + ', ' + q.base[1] + ' mm · ' + q.base[2] + '°') : '') +
-    fila('CAN', (!q.priv ? '<span class="mut">sync ' + (SYNC[q.syncCan] || q.syncCan) + '</span>' :
-      (q.can & 1) ? '<span class="ok">enlace</span>' : '<span class="mut">sin enlace</span>') +
-      (q.can & 2 ? ' · tengo zona' : '') + (q.can & 4 ? ' · el otro tiene zona' : '') + (otro ? ' · otro: ' + (ESTADO[otro] || otro) : '')) +
-    fila('Sync pieza yo / otro', (SYNC[q.sync & 255] || (q.sync & 255)) + ' / ' + (SYNC[q.sync >> 8] || (q.sync >> 8))) +
-    sensores(q);
+    fila('Largo de pieza', q.largo ? q.largo + ' mm' : '-') +
+    fila('Velocidad h / c', q.vh + ' % / ' + q.vc + ' %') +
+    fila('Sync CAN (40005)', SYNC[q.syncCan] || q.syncCan) +
+    fila('Radio de zona', q.rz ? q.rz + ' mm' : '-') +
+    fila('Búsqueda de la caja', !q.rz ? '-' : q.rastreo ? 'rastreo ' + q.rb + ' mm' : 'puntual (en A)') +
+    fila('A / B (sus ejes)', textoPunto(pts.a) + ' / ' + textoPunto(pts.b) + ' mm');
 }
 
 /** Pinta todo con la ultima lectura. */
 function pintar() {
   robots.forEach(function (q, i) {
     var k = $('k' + (i + 1));
-    k.textContent = !q.online ? 'offline' : q.estado ? ESTADO[q.estado] : (ERROR[q.error] || '?');
-    k.className = !q.online ? 'err' : q.estado ? ECLS[q.estado] : (q.error ? 'err' : 'ok');
+    k.textContent = !q.online ? 'offline' : q.error ? ERROR[q.error] || 'error ' + q.error : q.inicio ? 'en ciclo' : 'listo';
+    k.className = !q.online ? 'err' : q.error ? 'err' : q.inicio ? 'ok' : 'warn';
     tarjeta(i, q);
   });
   var on = robots.filter(function (q) { return q.online; });
-  $('kp').textContent = on.reduce(function (t, q) { return t + q.piezas; }, 0);
-  var zona = robots.map(function (q, i) { return q.online && q.zona ? 'R' + (i + 1) : ''; }).filter(Boolean);
-  $('kz').textContent = zona.length ? zona.join(' + ') : 'libre';
-  $('kz').className = zona.length > 1 ? 'err' : zona.length ? 'warn' : 'ok';
-  var can = on.some(function (q) { return q.can & 1; });
-  $('kc').textContent = can ? 'OK' : 'sin enlace'; $('kc').className = can ? 'ok' : 'mut';
-  $('kv').textContent = on.length ? on[0].vel + ' %' : '-';
+  var roles = robots.map(function (q) { return q.online ? (ROL[q.rol] || '?') : '-'; });
+  $('kr').textContent = roles.join(' / ');
+  var malRol = on.length == 2 && on[0].rol == on[1].rol;
+  $('kr').className = malRol ? 'err' : 'mut';
+  var dz = duenoZona();
+  $('kz').textContent = dz == 2 ? 'R1 + R2' : dz < 0 ? 'libre' : 'R' + (dz + 1);
+  $('kz').className = dz == 2 ? 'err' : dz < 0 ? 'ok' : 'warn';
+  var lleva = robots.map(function (q, i) { return q.online && q.pieza ? 'R' + (i + 1) : ''; }).filter(Boolean);
+  $('kp').textContent = lleva.length ? lleva.join(' + ') : 'ninguno';
+  $('kc').textContent = robots.map(function (q) { return q.online ? q.syncCan : '-'; }).join(' / ');
   dibujar();
   var a = [];
   robots.forEach(function (q, i) {
     var n = 'Robot ' + (i + 1) + ': ';
     if (!q.online) a.push(n + 'sin respuesta Modbus');
-    else if (q.estado == 4 || q.error == 1) a.push(n + 'EMERGENCIA');
-    else if (q.estado == 3 || q.error == 2) a.push(n + 'falla en el ciclo (Detener / rearmar)');
+    else if (q.error == 1) a.push(n + 'parada de emergencia');
+    else if (q.error == 2) a.push(n + 'error en pick and place (Detener para rearmar)');
   });
-  if (zona.length > 1) a.push('Los dos robots en la zona intermedia');
+  if (malRol) a.push('Los dos robots tienen el mismo rol: uno tiene que ser maestro y el otro esclavo');
+  if (dz == 2) a.push('Los dos robots en la zona intermedia');
   $('al').innerHTML = a.length ? a.map(function (t) { return '<div class="err">' + t + '</div>'; }).join('') : '<span class="ok">Sin alarmas</span>';
 }
 
@@ -326,7 +488,7 @@ function pedir() {
   fetch('/api/estado', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (e) {
     estado = e;
     robots = e.r.map(decodificar);
-    if (modoHmi === null) ponerModo(e.fuente != 'scada');
+    if (e.fuente == 'scada' && modoHmi) ponerModo(false);	/* por las dudas: el SCADA nunca manda */
     pintar();
     fin(true);
   }).catch(function () { fin(false); });
@@ -340,12 +502,14 @@ function fin(ok) {
 }
 
 /* ========================================================================= MODO */
+/** Modo fijo segun quien sirve la pagina: el ESP la manda con body.m-hmi (HMI), el SCADA sin ella. */
 function ponerModo(hmi) {
   modoHmi = hmi;
   document.body.className = hmi ? 'm-hmi' : '';
-  $('modo').textContent = 'Modo: ' + (hmi ? 'HMI' : 'SCADA');
+  $('modo').textContent = hmi ? 'HMI' : 'SCADA';
+  document.title = 'SCARA ' + (hmi ? 'HMI' : 'SCADA');
 }
-$('modo').onclick = function () { ponerModo(!modoHmi); };
+ponerModo(document.body.classList.contains('m-hmi'));
 
 /* ====================================================================== CONTROL */
 /** Escribe un registro de un robot. Devuelve una promesa que falla si el robot no confirmo. */
@@ -354,68 +518,89 @@ function escribir(r, reg, v) {
     if (!x.ok) return x.text().then(function (t) { throw new Error(t || 'error ' + x.status); });
   });
 }
-/** Escribe en todos los robots en linea (con propio, solo en los nuestros); informa en msg. */
-function aTodos(reg, v, msg, texto, propio) {
-  var r = robots.map(function (q, i) { return q.online && (!propio || q.priv) ? i + 1 : 0; }).filter(Boolean);
-  if (!r.length) { $(msg).textContent = 'Ningún robot en línea'; $(msg).className = 'err'; return; }
-  Promise.all(r.map(function (i) { return escribir(i, reg, v).then(function () { return 'R' + i + ' ok'; }, function (e) { return 'R' + i + ': ' + e.message; }); }))
-    .then(function (res) { $(msg).textContent = texto + ': ' + res.join(', '); $(msg).className = 'mut'; });
+function mensaje(id, t, cls) { $(id).textContent = t; $(id).className = cls || 'mut'; }
+function avisar(id, p, texto) {
+  mensaje(id, texto + '…');
+  return p.then(function () { mensaje(id, texto + ': ok', 'ok'); },
+    function (e) { mensaje(id, texto + ': ' + e.message, 'err'); throw e; });
 }
-function avisar(msg, p, texto) {
-  $(msg).textContent = texto + '…'; $(msg).className = 'mut';
-  p.then(function () { $(msg).textContent = texto + ': ok'; $(msg).className = 'ok'; },
-    function (e) { $(msg).textContent = texto + ': ' + e.message; $(msg).className = 'err'; });
+/**
+ * Escribe 40006 solo en el maestro: el ciclo lo controla el y se lo pasa al esclavo por CAN
+ * (id 0x010: inicio de ciclo / espera).
+ */
+function inicio(v, texto) {
+  var m = robots.map(function (q, i) { return q.online && q.rol == 1 ? i + 1 : 0; }).filter(Boolean);
+  if (!m.length) return mensaje('gmsg', 'No hay ningún maestro en línea', 'err');
+  if (m.length > 1) return mensaje('gmsg', 'Los dos están como maestro: fijá uno como esclavo', 'err');
+  avisar('gmsg', escribir(m[0], REG_INICIO, v), texto + ' (maestro R' + m[0] + ')').catch(function () {});
 }
+$('bi').onclick = function () { inicio(1, 'Iniciar'); };
+$('bd').onclick = function () { inicio(0, 'Detener'); };
 
-$('bi').onclick = function () { aTodos(REG_CICLO, 1, 'gmsg', 'Iniciar', true); };
-$('bd').onclick = function () { aTodos(REG_CICLO, 0, 'gmsg', 'Detener', true); };
-$('be').onclick = function () {
-  var parado = robots.some(function (q) { return q.emerg; });
-  aTodos(REG_EMERG, parado ? 0 : 1, 'gmsg', parado ? 'Liberar emergencia' : 'EMERGENCIA', true);
+/** Robot elegido en el desplegable y su objeto. */
+function elegido() { var r = +$('cr').value; return {r: r, q: robots[r - 1]}; }
+$('cr').onchange = function () { var e = elegido(); if (e.q && e.q.online && ROL[e.q.rol]) $('crol').value = e.q.rol; };
+$('brol').onclick = function () {
+  var e = elegido();
+  avisar('cmsg', escribir(e.r, REG_ROL, +$('crol').value), 'R' + e.r + ' rol ' + ROL[$('crol').value]).catch(function () {});
 };
-$('vel').oninput = function () { $('velv').textContent = this.value + ' %'; };
-$('vel').onchange = function () { aTodos(REG_VEL, +this.value, 'gmsg', 'Velocidad', true); };
 
-$('brol').onclick = function () { avisar('cmsg', escribir($('cr').value, 40001, +$('crol').value), 'Rol'); };
+/**
+ * Comando del acuerdo: CMD_X, CMD_Y (mm x10, ejes del robot r) y CMD_ACCION. Si es grabar A o B
+ * y el robot lo acepto, se recuerda en la vista (en sus ejes) para dibujarlo.
+ */
+function comando(r, x, y, accion, texto) {
+  if (isNaN(x) || isNaN(y)) return mensaje('cmsg', 'Faltan X e Y', 'err');
+  x = Math.round(x); y = Math.round(y);
+  if (Math.abs(x) > 3000 || Math.abs(y) > 3000) return mensaje('cmsg', 'En los ejes del robot queda fuera de ±3000 mm', 'err');
+  var p = escribir(r, REG_CMD_X, Math.round(x * 10)).then(function () { return escribir(r, REG_CMD_Y, Math.round(y * 10)); })
+    .then(function () { return escribir(r, REG_ACCION, accion); });
+  avisar('cmsg', p, 'R' + r + ' ' + texto + ' (' + x + ', ' + y + ' en sus ejes)').then(function () {
+    if (accion == 1) return;
+    var v = copia(vista);
+    v.pts[r - 1][accion == 2 ? 'a' : 'b'] = [x, y];
+    return guardarVista(v);
+  }).catch(function () {});
+}
 document.querySelectorAll('[data-a]').forEach(function (b) {
   b.onclick = function () {
-    var r = $('cr').value, a = +b.dataset.a, p, q = robots[r - 1];
-    if (q && !q.priv) { $('cmsg').textContent = 'R' + r + ' solo tiene los registros del acuerdo'; $('cmsg').className = 'err'; return; }
-    if (a <= 3) {
-      var x = parseFloat($('cx').value), y = parseFloat($('cy').value);
-      if (isNaN(x) || isNaN(y)) { $('cmsg').textContent = 'Faltan X e Y'; $('cmsg').className = 'err'; return; }
-      p = escribir(r, REG_CMD_X, Math.round(x * 10)).then(function () { return escribir(r, REG_CMD_Y, Math.round(y * 10)); })
-        .then(function () { return escribir(r, REG_ACCION, a); });
-    } else {
-      p = escribir(r, REG_ACCION, a);
-    }
-    avisar('cmsg', p, 'R' + r + ' ' + b.textContent);
+    var r = elegido().r, a = +b.dataset.a, x = parseFloat($('cx').value), y = parseFloat($('cy').value);
+    /* Grabar A o B con X e Y vacios: toma la punta actual (como "= punta"). */
+    if (a != 1 && $('cx').value.trim() === '' && $('cy').value.trim() === '') return puntaComo(a, b.textContent + ' = punta');
+    if (isNaN(x) || isNaN(y)) return mensaje('cmsg', 'Faltan X e Y', 'err');
+    var l = aRobot(r - 1, [x, y]);		/* global -> ejes del robot con su base de Vista */
+    comando(r, l[0], l[1], a, b.textContent + ' (' + x + ', ' + y + ' global)');
   };
 });
+/** Radio de la zona de interlock (40013): en los dos robots en linea, para que vean la misma zona. */
+$('brz').onclick = function () {
+  var v = Math.round(+$('rzona').value);
+  if (!(v >= 50 && v <= 2550)) return mensaje('cmsg', 'El radio de la zona va de 50 a 2550 mm', 'err');
+  var rs = robots.map(function (q, i) { return q.online ? i + 1 : 0; }).filter(Boolean);
+  if (!rs.length) return mensaje('cmsg', 'No hay robots en línea', 'err');
+  var p = rs.reduce(function (a, r) { return a.then(function () { return escribir(r, REG_RADIO_ZONA, v); }); }, Promise.resolve());
+  avisar('cmsg', p, 'Zona de interlock ' + v + ' mm en R' + rs.join(' y R')).catch(function () {});
+};
+/** Radio de la busqueda de la caja alrededor de A (40014) del robot elegido; no cambia el modo. */
+$('brb').onclick = function () {
+  var e = elegido(), v = Math.round(+$('rbusca').value);
+  if ($('rbusca').value.trim() === '' || !(v >= 20 && v <= 150)) return mensaje('cmsg', 'El radio de búsqueda va de 20 a 150 mm', 'err');
+  avisar('cmsg', escribir(e.r, REG_RADIO_BUSCA, v), 'R' + e.r + ' radio de búsqueda ' + v + ' mm').catch(function () {});
+};
+/** Modo de la busqueda (40015) del robot elegido: 0 puntual (toma en A), 1 rastreo (revisa el radio). */
+$('bmb').onclick = function () {
+  var e = elegido(), v = +$('mbusca').value;
+  avisar('cmsg', escribir(e.r, REG_MODO_BUSCA, v), 'R' + e.r + ' búsqueda ' + (v ? 'rastreo (revisa el radio)' : 'puntual (va al punto)')).catch(function () {});
+};
 
-/* ====================================================================== CONSOLA */
-function consola(c) {
-  avisar('cmsg', fetch('/api/consola', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-    body: 'c=' + encodeURIComponent(c)}).then(function (x) {
-    if (!x.ok) return x.text().then(function (t) { throw new Error(t || 'error ' + x.status); });
-  }), '"' + c + '"');
+/** A o B = la punta: la posicion real (40020/40021) del robot elegido como comando 2 o 3. */
+function puntaComo(accion, texto) {
+  var e = elegido();
+  if (!e.q || !e.q.online) return mensaje('cmsg', 'R' + e.r + ' no está en línea', 'err');
+  comando(e.r, e.q.x, e.q.y, accion, texto);		/* ya en sus ejes: no depende de la base */
 }
-$('cen').onclick = function () { var l = $('clin').value.trim(); if (l) consola(l); };
-$('clin').onkeydown = function (e) { if (e.key == 'Enter') $('cen').onclick(); };
-document.querySelectorAll('[data-c]').forEach(function (b) { b.onclick = function () { consola(b.dataset.c); }; });
-
-var logDesde = 0;
-function leerLog() {
-  if (!modoHmi) return setTimeout(leerLog, 1000);
-  fetch('/api/log?desde=' + logDesde, {cache: 'no-store'}).then(function (x) {
-    var t = Number(x.headers.get('X-Log-Total'));
-    return x.text().then(function (s) {
-      var l = $('log'), abajo = l.scrollTop + l.clientHeight >= l.scrollHeight - 4;
-      if (s) { l.textContent = (l.textContent + s).slice(-8000); if (abajo) l.scrollTop = l.scrollHeight; }
-      if (!isNaN(t)) logDesde = t;
-    });
-  }).catch(function () {}).then(function () { setTimeout(leerLog, 500); });
-}
+$('bpa').onclick = function () { puntaComo(2, 'A = punta'); };
+$('bpb').onclick = function () { puntaComo(3, 'B = punta'); };
 
 /* ========================================================================= WIFI */
 var MOTIVO = {201: 'no encuentra la red', 15: 'clave incorrecta', 202: 'clave incorrecta', 204: 'clave incorrecta', 203: 'el router rechazó la conexión', 210: 'seguridad no soportada', 211: 'seguridad no soportada'};
@@ -457,9 +642,107 @@ $('fw').onsubmit = function (ev) {
     .catch(function () { $('wmsg').textContent = 'Sin respuesta (si estabas en la red vieja, entrá por Red1)'; });
 };
 
+/* =================================================================== DIALOGO VISTA */
+// Un bloque por robot: base X / Y, giro de su +X y sentido de su +Y.
+$('vrob').innerHTML = [0, 1].map(function (i) {
+  return '<label>Robot ' + (i + 1) + ': base X / Y respecto del 0,0 (mm) · su +X apunta a (° antihorario desde el +X común) · su +Y</label>' +
+    '<div style="display:flex;gap:6px"><input id="v' + i + 'x" type="number" step="any"><input id="v' + i + 'y" type="number" step="any">' +
+    '<input id="v' + i + 'g" type="number" step="any"><select id="v' + i + 'a"><option value="1">90° antihorario</option><option value="0">90° horario</option></select></div>' +
+    '<div style="display:flex;gap:6px;align-items:center;margin-top:4px"><span class="mut" style="font-size:12px;white-space:nowrap">eslabones (mm)</span>' +
+    '<input id="v' + i + 'l1" type="number" min="1" step="any" title="Brazo: hombro a codo"><input id="v' + i + 'l2" type="number" min="1" step="any" title="Antebrazo: codo a punta">' +
+    '<button type="button" id="v' + i + 'inv" title="El brazo se dibuja desde X/Y: hay dos posturas posibles. Pasa el codo al otro lado">Invertir codo</button></div>';
+}).join('');
+function vistaForm(v) {
+  $('v_w').value = v.w; $('v_h').value = v.h;
+  v.r.forEach(function (e, i) {
+    $('v' + i + 'x').value = e.x; $('v' + i + 'y').value = e.y; $('v' + i + 'g').value = e.giro; $('v' + i + 'a').value = e.yAnti ? '1' : '0';
+    $('v' + i + 'l1').value = e.l1 || L1; $('v' + i + 'l2').value = e.l2 || L2; ponerInv(i, e.inv === true);
+  });
+}
+/** Estado del boton de invertir codo del robot i (se guarda en data-inv). */
+function ponerInv(i, inv) {
+  var b = $('v' + i + 'inv');
+  b.dataset.inv = inv ? '1' : '';
+  b.textContent = inv ? 'Codo invertido' : 'Invertir codo';
+  b.style.borderColor = inv ? 'var(--warn)' : '';
+}
+[0, 1].forEach(function (i) { $('v' + i + 'inv').onclick = function () { ponerInv(i, !this.dataset.inv); previa(); }; });
+/** Vista que lee el formulario (sin los puntos A/B, que no se editan aca). */
+function formVista() {
+  var num = function (id) { return parseFloat($(id).value) || 0; };
+  var v = copia(vista);
+  v.w = Math.max(100, num('v_w')); v.h = Math.max(100, num('v_h'));
+  v.r = [0, 1].map(function (i) {
+    return {x: num('v' + i + 'x'), y: num('v' + i + 'y'), giro: num('v' + i + 'g'), yAnti: $('v' + i + 'a').value == '1',
+      l1: num('v' + i + 'l1') > 0 ? num('v' + i + 'l1') : L1, l2: num('v' + i + 'l2') > 0 ? num('v' + i + 'l2') : L2,
+      inv: !!$('v' + i + 'inv').dataset.inv};
+  });
+  return v;
+}
+/* Mientras el panel esta abierto el dibujo muestra lo del formulario; vistaAntes es lo guardado,
+   que vuelve al cerrar sin Guardar. */
+var vistaAntes = null;
+function previa() { vista = formVista(); dibujar(); }
+/** Ubica el panel de Vista sobre la columna derecha, debajo de la barra de arriba. */
+function ubicarVista() {
+  var d = $('dv'), h = document.querySelector('header').getBoundingClientRect(), p = document.querySelector('.panel').getBoundingClientRect();
+  var angosto = innerWidth <= 900;
+  d.style.top = (angosto ? 6 : h.bottom + 6) + 'px';
+  d.style.bottom = '6px';
+  d.style.left = (angosto ? 6 : p.left) + 'px';
+  d.style.right = (angosto ? 6 : innerWidth - p.right) + 'px';
+}
+addEventListener('resize', function () { if ($('dv').open) ubicarVista(); });
+$('bvc').onclick = function () {
+  if ($('dv').open) return $('vcer').onclick();
+  vistaAntes = copia(vista);
+  vistaForm(vista);
+  mensaje('vmsg', 'El dibujo muestra los cambios al instante. Guardar lo deja en el servidor para todos; Cerrar sin guardar lo vuelve atrás.');
+  ubicarVista();
+  $('dv').show();
+};
+$('vcer').onclick = function () {
+  if (vistaAntes) { vista = vistaAntes; vistaAntes = null; dibujar(); }
+  $('dv').close();
+};
+$('fv').addEventListener('input', previa);
+$('fv').addEventListener('change', previa);
+$('vdef').onclick = function () { vistaForm(VISTA_FAB); previa(); };
+/**
+ * Hacer coincidir los intercambios: el punto de intercambio de cada robot (B del maestro, A
+ * del esclavo, en sus ejes) tiene que caer en el 0,0. Es el grabado desde esta pagina; si no
+ * hay, la punta actual del robot (dejarlo parado sobre la marca de intercambio). Se corre la
+ * base de cada uno sin tocar su giro: base = -(ex * px + ey * py). Queda en el formulario; se
+ * guarda con Guardar.
+ */
+$('vint').onclick = function () {
+  var res = [];
+  [0, 1].forEach(function (i) {
+    var q = robots[i], n = 'R' + (i + 1);
+    if (!q || !q.online || !(q.rol == 1 || q.rol == 2)) return res.push(n + ': sin rol (¿en línea?)');
+    var k = q.rol == 1 ? 'b' : 'a', p = (vista.pts[i] || {})[k], de = 'su ' + k.toUpperCase() + ' grabado';
+    if (!p) { p = [q.x, q.y]; de = 'su punta actual (no hay ' + k.toUpperCase() + ' grabado desde esta página)'; }
+    var g = rad(parseFloat($('v' + i + 'g').value) || 0), ex = [Math.cos(g), Math.sin(g)];
+    var ey = $('v' + i + 'a').value == '1' ? [-ex[1], ex[0]] : [ex[1], -ex[0]];
+    $('v' + i + 'x').value = Math.round(-(ex[0] * p[0] + ey[0] * p[1]));
+    $('v' + i + 'y').value = Math.round(-(ex[1] * p[0] + ey[1] * p[1]));
+    res.push(n + ' (' + ROL[q.rol] + '): base corrida para que ' + de + ' caiga en el 0,0');
+  });
+  mensaje('vmsg', res.join(' · ') + '. Revisá y tocá Guardar.');
+  previa();
+};
+$('fv').onsubmit = function (ev) {
+  ev.preventDefault();
+  var v = formVista();
+  mensaje('vmsg', 'Guardando…');
+  guardarVista(v).then(function () { vistaAntes = copia(v); mensaje('vmsg', 'Guardado: ya la ven todos los conectados.', 'ok'); },
+    function (e) { mensaje('vmsg', 'No se guardó: ' + e.message, 'err'); });
+};
+
+leerVista();
+setInterval(leerVista, 3000);		// los cambios de otro se ven a los pocos segundos
 setInterval(wifi, 2000);
 pedir();
-leerLog();
 </script>
 </body>
 </html>

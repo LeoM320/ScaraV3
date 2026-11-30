@@ -62,19 +62,4 @@ menu "Gateway SCARA"
             default 1000
     endmenu
 
-    menu "Consola del STM32 (UART directa, tramas UNER)"
-        config GW_CON_UART
-            int "Numero de UART"
-            default 1
-            range 1 2
-
-        config GW_CON_TX
-            int "GPIO TX (a PB7 del STM32, conector P2)"
-            default 17
-
-        config GW_CON_RX
-            int "GPIO RX (a PB6 del STM32, conector P2)"
-            default 18
-    endmenu
-
 endmenu

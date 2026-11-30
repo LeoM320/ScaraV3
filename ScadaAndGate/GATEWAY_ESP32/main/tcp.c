@@ -7,12 +7,10 @@
  *
  * | CMD  | Nombre    | Pedido                  | Respuesta                                  |
  * |------|-----------|-------------------------|--------------------------------------------|
- * | 0x20 | GET_ROBOT | [robot 1..2]            | [robot, online, 64 x u16] (40001..40064)   |
- * | 0x23 | GET_LOG   | [desde u32]             | [total u32, texto de la consola del STM32] |
+ * | 0x20 | GET_ROBOT | [robot 1..2]            | [robot, online, 24 x u16] (40001..40024)   |
  * | 0x24 | GET_WIFI  | -                       | JSON de la red                             |
  * | 0x25 | GET_REDES | -                       | JSON de las redes que ve (~2 s)            |
  * | 0x30 | ESCRIBIR  | [robot, reg u16, val u16] | [robot, 1 confirmo / 0 no]               |
- * | 0x33 | CONSOLA   | [texto]                 | [resultado CONSOLA_*]                      |
  * | 0x34 | SET_WIFI  | [ssid 0 clave 0 ip]     | [1 guardada / 0 invalida], despues reconecta |
  * | 0xFF | ERROR     | -                       | [cmd, codigo] 1 desconocido, 2 largo, 3 checksum, 4 parametro |
  *
@@ -27,18 +25,15 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "robots.h"
-#include "consola.h"
 #include "wifi.h"
 #include "tcp.h"
 
 #define UNER_MAX_CARGA		250		///< Carga maxima (CMD + payload).
 
 #define CMD_GET_ROBOT		0x20	///< Registros de un robot.
-#define CMD_GET_LOG			0x23	///< Salida de la consola del STM32.
 #define CMD_GET_WIFI		0x24	///< Estado WiFi.
 #define CMD_GET_REDES		0x25	///< Redes visibles.
 #define CMD_ESCRIBIR		0x30	///< Escribe un registro de un robot.
-#define CMD_CONSOLA			0x33	///< Linea de consola a nuestro robot.
 #define CMD_SET_WIFI		0x34	///< Cambia la red de la STA.
 #define CMD_ERROR			0xFF	///< Respuesta de error.
 
@@ -96,8 +91,6 @@ static void enviar_error(int sock, uint8_t cmd, uint8_t codigo){
 static int atender(const uint8_t *c, int n){
 	robot_t r;						// lectura de un robot
 	char texto[UNER_MAX_CARGA];		// payload como texto
-	uint32_t desde;					// posicion del log
-	uint32_t total;					// posicion siguiente
 	int k;							// largo
 	resp[0] = c[0];
 	switch(c[0]){
@@ -109,20 +102,12 @@ static int atender(const uint8_t *c, int n){
 			return -ERR_PARAMETRO;
 		}
 		resp[1] = c[1];
-		resp[2] = !r.online ? 0 : (r.n == ROBOT_REGS_MIN) ? 2 : 1;	// 2: solo el acuerdo
+		resp[2] = r.online ? 1 : 0;
 		for(int i = 0; i < ROBOT_REGS; i++){
 			resp[3 + 2 * i] = r.reg[i] & 0xFF;
 			resp[4 + 2 * i] = r.reg[i] >> 8;
 		}
 		return 3 + 2 * ROBOT_REGS;
-	case CMD_GET_LOG:
-		if(n != 5){
-			return -ERR_LARGO;
-		}
-		desde = c[1] | (c[2] << 8) | (c[3] << 16) | ((uint32_t)c[4] << 24);
-		k = consola_log(desde, (char *)&resp[5], UNER_MAX_CARGA - 5, &total);
-		memcpy(&resp[1], &total, 4);	// el ESP32 es little endian
-		return 5 + k;
 	case CMD_GET_WIFI:
 	case CMD_GET_REDES:
 		if(n != 1){
@@ -142,14 +127,6 @@ static int atender(const uint8_t *c, int n){
 		resp[1] = c[1];
 		resp[2] = robots_escribir(c[1], c[2] | (c[3] << 8), c[4] | (c[5] << 8));
 		return 3;
-	case CMD_CONSOLA:
-		if(n < 2 || n - 1 > CONSOLA_LINEA){
-			return -ERR_LARGO;
-		}
-		memcpy(texto, &c[1], n - 1);
-		texto[n - 1] = '\0';
-		resp[1] = consola_ejecutar(texto);
-		return 2;
 	case CMD_SET_WIFI:{
 		char *clave;				// segundo texto
 		char *ip;					// tercero

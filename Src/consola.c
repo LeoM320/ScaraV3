@@ -28,6 +28,7 @@
 #include "modbus.h"
 #include "can.h"
 #include "ciclo.h"
+#include "tomar.h"
 #include "config.h"
 
 /* ============================================================================ DATOS */
@@ -40,6 +41,12 @@ static volatile uint8_t rx_leer = 0;		///< Proxima posicion a leer (la mueve sol
 static const volatile uint8_t *tx_trama;	///< Trama UNER que se esta mandando (NULL = ninguna).
 static volatile uint8_t tx_n;				///< Bytes de la trama en curso (0 = no se transmite).
 static volatile uint8_t tx_i;				///< Proximo byte a mandar.
+
+#define TXT_TAM	1024	///< Buffer del texto que sale por la consola. Potencia de 2.
+
+static volatile uint8_t txt_buf[TXT_TAM];	///< Buffer circular: enviar() escribe, la interrupcion lee.
+static volatile uint16_t txt_escribir = 0;	///< Proxima posicion a escribir (la mueve solo enviar()).
+static volatile uint16_t txt_leer = 0;		///< Proximo byte a mandar (lo mueve solo la interrupcion).
 static microrl_t rl;						///< Estado de la consola: linea en edicion e historial.
 
 /* ============================================================== ENVIO Y RECEPCION */
@@ -48,24 +55,28 @@ static microrl_t rl;						///< Estado de la consola: linea en edicion e historia
  * @brief Envia un texto por USART1. microrl la usa para el eco y el prompt; los comandos,
  *        para responder.
  *
- * Espera, byte a byte, a que se libere el registro de transmision y a que no haya una trama
- * UNER saliendo (la manda la interrupcion): asi el texto no corta una trama al medio.
+ * No espera: copia el texto al buffer circular y la interrupcion (TXE) lo va sacando, despues
+ * de la trama UNER que este saliendo (asi el texto no corta una trama al medio). Antes
+ * esperaba byte a byte (~87 us por caracter a 115200) y un aviso largo frenaba el loop mas de
+ * lo que aguanta el CAN (el maestro da el enlace por caido con ~15 ms sin respuesta). Si el
+ * buffer se llena, el resto del texto se pierde: nunca frena el loop.
  * @param texto cadena terminada en '\0'.
  */
 void enviar(const char *texto)
 {
+	uint16_t w = txt_escribir;
 	while (*texto != '\0') {
-		for (;;) {
-			__disable_irq();
-			if (tx_n == 0 && (USART1->SR & USART_SR_TXE)) {
-				USART1->DR = *texto;
-				__enable_irq();
-				break;
-			}
-			__enable_irq();
+		uint16_t siguiente = (w + 1) & (TXT_TAM - 1);
+		if (siguiente == txt_leer) {
+			break;			/* lleno: se pierde el resto */
 		}
-		texto++;
+		txt_buf[w] = (uint8_t)*texto++;
+		w = siguiente;
 	}
+	txt_escribir = w;
+	__disable_irq();		/* la interrupcion tambien escribe CR1 */
+	USART1->CR1 |= USART_CR1_TXEIE;
+	__enable_irq();
 }
 
 /**
@@ -110,8 +121,8 @@ int consola_tx_libre(void)
 
 /**
  * @brief Interrupcion de USART1: cada byte recibido pasa por la maquina UNER, que separa las
- *        tramas y deja el resto en el buffer de la consola; con TXE manda la trama UNER byte a
- *        byte.
+ *        tramas y deja el resto en el buffer de la consola; con TXE manda byte a byte la trama
+ *        UNER y, cuando no hay ninguna, el texto de enviar().
  *
  * Leer SR y despues DR tambien borra el error de overrun, si lo hubo. Los bytes con error de
  * trama o ruido se descartan (por ejemplo, el ESP32 reiniciandose).
@@ -127,11 +138,16 @@ void USART1_IRQHandler(void)
 		}
 	}
 	if ((cr & USART_CR1_TXEIE) && (sr & USART_SR_TXE)) {
-		if (tx_i < tx_n) {
-			USART1->DR = tx_trama[tx_i++];
+		if (tx_n != 0 && tx_i < tx_n) {
+			USART1->DR = tx_trama[tx_i++];		/* primero la trama UNER entera */
 		} else {
-			USART1->CR1 = cr & ~USART_CR1_TXEIE;
 			tx_n = 0;
+			if (txt_leer != txt_escribir) {	/* despues el texto de enviar() */
+				USART1->DR = txt_buf[txt_leer];
+				txt_leer = (txt_leer + 1) & (TXT_TAM - 1);
+			} else {
+				USART1->CR1 = cr & ~USART_CR1_TXEIE;
+			}
 		}
 	}
 }
@@ -145,7 +161,7 @@ static void cmd_help(void)
 {
 	static const char *const ayuda[] = {
 		"help                              esta lista\r\n",
-		"led [on|off]                      prende o apaga el LED; sin dato, su estado\r\n",
+		"led [on|off|latido]               LED fijo o latiendo (de arranque); sin dato, su estado\r\n",
 		"--- brazo ---\r\n",
 		"servo                             estado de los servos (hombro, codo, gripper)\r\n",
 		"servo <nombre> <0..180> | off     angulo en rampa (el gripper va directo) / apaga el PWM\r\n",
@@ -175,6 +191,9 @@ static void cmd_help(void)
 		"ciclo garra abre|cierra           prueba el gripper (PWM unos segundos y lo apaga)\r\n",
 		"ciclo toma | deja                 prueba la rutina de toma o de dejado aca mismo\r\n",
 		"ciclo ajuste <param> <valor>      parametros del ciclo (ver ciclo ajuste)\r\n",
+		"tomar <x> <y> | off               va al punto, homing, abre, baja 65 mm, cierra y homing\r\n",
+		"tomar avanzado <x> <y>            igual, pero mide alto y orientacion de la caja con tof1\r\n",
+		"trasladar <x1> <y1> <x2> <y2>     tomar avanzado en 1, homing, va a 2, deja y se retira\r\n",
 		"config [guardar | fabrica]        configuracion guardada en flash\r\n",
 	};
 	for (unsigned i = 0; i < sizeof(ayuda) / sizeof(ayuda[0]); i++) {
@@ -182,22 +201,51 @@ static void cmd_help(void)
 	}
 }
 
+#define LATIDO_MS		1000	///< Periodo del latido del LED [ms].
+#define LATIDO_PULSO_MS	80		///< Duracion de cada destello del latido [ms].
+#define LATIDO_SEGUNDO	250		///< Cuando empieza el segundo destello dentro del periodo [ms].
+
+static uint8_t led_latido = 1;	///< 1 = el LED late solo (de arranque); "led on|off" lo fija.
+
 /**
- * @brief led [on|off]: prende o apaga el LED de PC13 y responde el estado que quedo.
+ * @brief Latido del LED de PC13: dos destellos cortos por segundo mientras el loop anda (si el
+ *        programa se cuelga, el LED queda fijo). La llama tareas_fondo() en cada pasada.
+ */
+void led_latir(void)
+{
+	if (!led_latido) {
+		return;
+	}
+	uint32_t t = ms % LATIDO_MS;
+	int prendido = (t < LATIDO_PULSO_MS) || (t >= LATIDO_SEGUNDO && t < LATIDO_SEGUNDO + LATIDO_PULSO_MS);
+	GPIOC->BSRR = prendido ? GPIO_BSRR_BR13 : GPIO_BSRR_BS13;	/* activo en bajo */
+}
+
+/**
+ * @brief led [on|off|latido]: prende o apaga fijo el LED de PC13 (deja de latir) o lo vuelve a
+ *        hacer latir, y responde el estado que quedo.
  * @param argc cantidad de palabras.
  * @param argv palabras de la linea.
  */
 static void cmd_led(int argc, const char *const *argv)
 {
 	if (argc == 2 && strcmp(argv[1], "on") == 0) {
+		led_latido = 0;
 		GPIOC->BSRR = GPIO_BSRR_BR13;	/* LED activo en bajo: pin en 0 = prendido */
 	} else if (argc == 2 && strcmp(argv[1], "off") == 0) {
+		led_latido = 0;
 		GPIOC->BSRR = GPIO_BSRR_BS13;
+	} else if (argc == 2 && strcmp(argv[1], "latido") == 0) {
+		led_latido = 1;
 	} else if (argc != 1) {
-		enviar("ERROR: uso: led [on|off]\r\n");
+		enviar("ERROR: uso: led [on|off|latido]\r\n");
 		return;
 	}
-	enviar((GPIOC->ODR & GPIO_ODR_OD13) ? "led=off\r\n" : "led=on\r\n");
+	if (led_latido) {
+		enviar("led=latido\r\n");
+	} else {
+		enviar((GPIOC->ODR & GPIO_ODR_OD13) ? "led=off\r\n" : "led=on\r\n");
+	}
 }
 
 /** @brief Un comando de la consola: nombre, funcion y si mueve el robot. */
@@ -232,8 +280,34 @@ static const comando_t comandos[] = {
 	{"modbus", cmd_modbus,  0},
 	{"can",    cmd_can,     0},
 	{"ciclo",  cmd_ciclo,   0},
+	{"tomar",  cmd_tomar,   1},
+	{"trasladar", cmd_trasladar, 1},
 	{"config", cmd_config,  0},
 };
+
+/**
+ * @brief Busca y ejecuta un comando.
+ * @param argc cantidad de palabras.
+ * @param argv palabras de la linea.
+ * @param de_afuera 1 si lo escribio una persona (consola o UNER): con el ciclo en marcha no
+ *        se aceptan los que mueven algo. 0 si lo manda el propio firmware (ciclo, rutinas).
+ */
+static void ejecutar(int argc, const char *const *argv, int de_afuera)
+{
+	for (unsigned i = 0; i < sizeof(comandos) / sizeof(comandos[0]); i++) {
+		if (strcmp(argv[0], comandos[i].nombre) == 0) {
+			if (de_afuera && comandos[i].mueve && argc > 1 && ciclo_estado() == EST_CICLO) {
+				enviar("ERROR: el ciclo automatico esta en marcha (ciclo off para detenerlo)\r\n");
+			} else {
+				comandos[i].fn(argc, argv);
+			}
+			return;
+		}
+	}
+	enviar("ERROR: comando desconocido: ");
+	enviar(argv[0]);
+	enviar("\r\n");
+}
 
 /**
  * @brief Ejecuta un comando. microrl la llama al apretar Enter (y uner.c con las lineas que
@@ -247,20 +321,20 @@ static const comando_t comandos[] = {
  */
 int consola_ejecutar(int argc, const char *const *argv)
 {
-	for (unsigned i = 0; i < sizeof(comandos) / sizeof(comandos[0]); i++) {
-		if (strcmp(argv[0], comandos[i].nombre) == 0) {
-			if (comandos[i].mueve && argc > 1 && ciclo_estado() == EST_CICLO) {
-				enviar("ERROR: el ciclo automatico esta en marcha (ciclo off para detenerlo)\r\n");
-			} else {
-				comandos[i].fn(argc, argv);
-			}
-			return 0;
-		}
-	}
-	enviar("ERROR: comando desconocido: ");
-	enviar(argv[0]);
-	enviar("\r\n");
+	ejecutar(argc, argv, 1);
 	return 0;
+}
+
+/**
+ * @brief Ejecuta un comando pedido por el propio firmware (el ciclo y las rutinas de tomar y
+ *        dejar): igual que la consola, pero sin el bloqueo de los que mueven con el ciclo en
+ *        marcha, porque es el ciclo el que los pide.
+ * @param argc cantidad de palabras.
+ * @param argv palabras de la linea.
+ */
+void consola_interno(int argc, const char *const *argv)
+{
+	ejecutar(argc, argv, 0);
 }
 
 /* ============================================================================== API */

@@ -12,12 +12,14 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_http_server.h"
+#include "nvs.h"
 #include "robots.h"
-#include "consola.h"
 #include "wifi.h"
 #include "hmi.h"
 
 #define HMI_SOCKETS		6			///< Conexiones HTTP abiertas a la vez.
+#define HMI_NVS			"hmi"		///< Espacio de NVS de la pagina.
+#define HMI_VISTA_MAX	1024		///< Tamano maximo del JSON de la vista (con NUL).
 
 extern const char paginaInicio[] asm("_binary_index_html_start");	///< HTML embebido (con NUL final).
 extern const char paginaFin[] asm("_binary_index_html_end");		///< Fin del HTML.
@@ -148,57 +150,6 @@ static esp_err_t post_escribir(httpd_req_t *req){
 }
 
 /**
- * @brief POST /api/consola con cuerpo c=<linea>: 200 {"ok":1}; 409 ocupado; 502 sin
- *        respuesta; 400 invalida.
- * @param req pedido.
- * @return resultado del envio.
- */
-static esp_err_t post_consola(httpd_req_t *req){
-	char cuerpo[200];				// cuerpo
-	char c[200];					// linea
-	int res;						// resultado
-	if(!leer_cuerpo(req, cuerpo, sizeof(cuerpo)) || !valor(cuerpo, "c", c, sizeof(c))){
-		return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "falta c");
-	}
-	res = consola_ejecutar(c);
-	if(res == CONSOLA_OK){
-		return responder(req, "application/json", "{\"ok\":1}", HTTPD_RESP_USE_STRLEN);
-	}
-	if(res == CONSOLA_OCUPADO){
-		httpd_resp_set_status(req, "409 Conflict");
-		return httpd_resp_send(req, "todavia corre el comando anterior", HTTPD_RESP_USE_STRLEN);
-	}
-	if(res == CONSOLA_SIN_RESPUESTA){
-		httpd_resp_set_status(req, "502 Bad Gateway");
-		return httpd_resp_send(req, "el STM32 no respondio", HTTPD_RESP_USE_STRLEN);
-	}
-	return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "linea de 1 a 60 caracteres sin acentos");
-}
-
-/**
- * @brief GET /api/log?desde=n: texto de la consola desde n; X-Log-Total trae la posicion
- *        para el proximo pedido.
- * @param req pedido.
- * @return resultado del envio.
- */
-static esp_err_t get_log(httpd_req_t *req){
-	static char buf[4096];			// texto (el servidor HTTP es una sola tarea)
-	char q[32];						// query
-	char v[12];						// desde
-	char total[12];					// encabezado
-	uint32_t desde = 0;				// posicion pedida
-	uint32_t fin;					// posicion siguiente
-	int n;							// bytes
-	if(httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && valor(q, "desde", v, sizeof(v))){
-		desde = strtoul(v, NULL, 10);
-	}
-	n = consola_log(desde, buf, sizeof(buf), &fin);
-	snprintf(total, sizeof(total), "%lu", (unsigned long)fin);
-	httpd_resp_set_hdr(req, "X-Log-Total", total);
-	return responder(req, "text/plain; charset=utf-8", buf, n);
-}
-
-/**
  * @brief GET /api/wifi: estado de la red.
  * @param req pedido.
  * @return resultado del envio.
@@ -241,6 +192,52 @@ static esp_err_t post_wifi(httpd_req_t *req){
 	return responder(req, "application/json", "{\"ok\":1}", HTTPD_RESP_USE_STRLEN);
 }
 
+/**
+ * @brief GET /api/vista: configuracion de los gemelos digitales (JSON que arma la pagina:
+ *        area, base, ejes y eslabones de cada robot). "{}" si nunca se guardo.
+ * @param req pedido.
+ * @return resultado del envio.
+ */
+static esp_err_t get_vista(httpd_req_t *req){
+	char buf[HMI_VISTA_MAX];		// JSON guardado
+	size_t n = sizeof(buf);			// largo
+	nvs_handle_t h;					// espacio HMI_NVS
+	bool ok = false;				// se leyo
+	if(nvs_open(HMI_NVS, NVS_READONLY, &h) == ESP_OK){
+		ok = nvs_get_str(h, "vista", buf, &n) == ESP_OK;
+		nvs_close(h);
+	}
+	return responder(req, "application/json", ok ? buf : "{}", HTTPD_RESP_USE_STRLEN);
+}
+
+/**
+ * @brief POST /api/vista con el JSON de la vista en el cuerpo: lo guarda en NVS para que lo
+ *        vean todos los conectados (la pagina lo vuelve a pedir cada pocos segundos).
+ * @param req pedido.
+ * @return resultado del envio.
+ */
+static esp_err_t post_vista(httpd_req_t *req){
+	char buf[HMI_VISTA_MAX];		// JSON
+	nvs_handle_t h;					// espacio HMI_NVS
+	esp_err_t err;					// resultado
+	if(!leer_cuerpo(req, buf, sizeof(buf)) || buf[0] != '{'){
+		return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "se espera un JSON de hasta 1 kB");
+	}
+	err = nvs_open(HMI_NVS, NVS_READWRITE, &h);
+	if(err == ESP_OK){
+		err = nvs_set_str(h, "vista", buf);
+		if(err == ESP_OK){
+			err = nvs_commit(h);
+		}
+		nvs_close(h);
+	}
+	if(err != ESP_OK){
+		ESP_LOGE(TAG, "No se pudo guardar la vista: %s", esp_err_to_name(err));
+		return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no se pudo guardar en el ESP32");
+	}
+	return responder(req, "application/json", "{\"ok\":1}", HTTPD_RESP_USE_STRLEN);
+}
+
 /* ============================================================================== API */
 
 void hmi_iniciar(void){
@@ -248,11 +245,11 @@ void hmi_iniciar(void){
 		{.uri = "/", .method = HTTP_GET, .handler = get_pagina},
 		{.uri = "/api/estado", .method = HTTP_GET, .handler = get_estado},
 		{.uri = "/api/escribir", .method = HTTP_POST, .handler = post_escribir},
-		{.uri = "/api/consola", .method = HTTP_POST, .handler = post_consola},
-		{.uri = "/api/log", .method = HTTP_GET, .handler = get_log},
 		{.uri = "/api/wifi", .method = HTTP_GET, .handler = get_wifi},
 		{.uri = "/api/wifi", .method = HTTP_POST, .handler = post_wifi},
 		{.uri = "/api/wifi/redes", .method = HTTP_GET, .handler = get_redes},
+		{.uri = "/api/vista", .method = HTTP_GET, .handler = get_vista},
+		{.uri = "/api/vista", .method = HTTP_POST, .handler = post_vista},
 	};
 	httpd_handle_t srv = NULL;		// servidor
 	httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();

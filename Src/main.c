@@ -36,6 +36,7 @@
 #include "registros.h"
 #include "can.h"
 #include "ciclo.h"
+#include "tomar.h"
 #include "config.h"
 #include "brazo.h"
 #include "extremo.h"
@@ -87,9 +88,11 @@ int tareas_fondo(void)
 	tof_actualizar();
 	aviso |= can_actualizar();
 	aviso |= ciclo_actualizar();
+	aviso |= tomar_actualizar();
 	regs_actualizar();
 	modbus_procesar();
 	aviso |= config_revisar();
+	led_latir();
 	watchdog_refrescar();
 	return aviso;
 }

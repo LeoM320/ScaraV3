@@ -34,20 +34,20 @@ test('parser descarta basura y checksum inválido, y resincroniza', () => {
   assert.equal(frames[0].cmd, CMD.GET_ROBOT);
 });
 
-test('decodeRobot: 64 registros crudos', () => {
-  const p = Buffer.alloc(130);
+test('decodeRobot: 24 registros crudos', () => {
+  const p = Buffer.alloc(50);
   p[0] = 1; p[1] = 1;
-  p.writeUInt16LE(3, 2 + 2 * 14);       // 40015 estado
+  p.writeUInt16LE(3, 2 + 2 * 14);       // 40015 libre
   p.writeInt16LE(-802, 2 + 2 * 20);     // 40021 y
   const r = decodeRobot(p);
   assert.equal(r.online, true);
-  assert.equal(r.reg.length, 64);
+  assert.equal(r.reg.length, 24);
   assert.equal(r.reg[14], 3);
   assert.equal(r.reg[20], 0x10000 - 802);
-  assert.throws(() => decodeRobot(Buffer.alloc(51)));
+  assert.throws(() => decodeRobot(Buffer.alloc(130)));
 });
 
-test('EspLink contra el simulador: GET_ROBOT, ESCRIBIR, CONSOLA y comando desconocido', async () => {
+test('EspLink contra el simulador: GET_ROBOT, ESCRIBIR y comando desconocido', async () => {
   const sim = createSimulator();
   await new Promise((resolve) => sim.server.listen(0, '127.0.0.1', resolve));
   const link = new EspLink({ host: '127.0.0.1', port: sim.server.address().port, timeoutMs: 500 });
@@ -59,7 +59,6 @@ test('EspLink contra el simulador: GET_ROBOT, ESCRIBIR, CONSOLA y comando descon
     assert.equal(decodeRobot(await link.request(CMD.GET_ROBOT, [2])).online, false);
     assert.deepEqual([...(await link.request(CMD.ESCRIBIR, escribirPayload(1, 40014, 80)))], [1, 1]);
     assert.equal(decodeRobot(await link.request(CMD.GET_ROBOT, [1])).reg[13], 80);
-    assert.deepEqual([...(await link.request(CMD.CONSOLA, Buffer.from('pos')))], [1]);
     await assert.rejects(link.request(0x7e), /rechaz/);
   } finally {
     link.stop();

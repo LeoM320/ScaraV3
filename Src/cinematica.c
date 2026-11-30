@@ -178,28 +178,3 @@ int cin_inversa(float x, float y, int lado, int32_t *q1, int32_t *q2)
 	return 1;
 }
 
-/**
- * @brief Pasa un punto de los ejes de este robot al sistema comun del acuerdo (origen en el
- *        centro de la zona I): rota los ejes cfg.base[2] y suma la posicion de la base.
- * @param xb, yb punto en los ejes del robot [mm].
- * @param xc, yc donde se deja el punto en el sistema comun [mm].
- */
-void cin_a_comun(float xb, float yb, float *xc, float *yc)
-{
-	float g = cfg.base[2] * PI_F / 1800.0f, c = coseno(g), s = seno(g);
-	*xc = c * xb - s * yb + cfg.base[0] / 10.0f;
-	*yc = s * xb + c * yb + cfg.base[1] / 10.0f;
-}
-
-/**
- * @brief Pasa un punto del sistema comun a los ejes de este robot (inversa de cin_a_comun).
- * @param xc, yc punto en el sistema comun [mm].
- * @param xb, yb donde se deja el punto en los ejes del robot [mm].
- */
-void cin_a_base(float xc, float yc, float *xb, float *yb)
-{
-	float g = cfg.base[2] * PI_F / 1800.0f, c = coseno(g), s = seno(g);
-	float dx = xc - cfg.base[0] / 10.0f, dy = yc - cfg.base[1] / 10.0f;
-	*xb = c * dx + s * dy;
-	*yb = -s * dx + c * dy;
-}

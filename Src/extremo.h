@@ -9,8 +9,16 @@
 #include <stdint.h>
 
 #define MOT_PWM_MAX 1000		///< CCR de TIM2 para el 100 % (ARR + 1, periodo de ~1 ms).
-#define MOT_GRADOS_FLANCO 6		///< Grados del gripper por flanco de giro ((A - B) / 2).
-#define MOT_DECIMAS_MM_VUELTA 70	///< Avance de la barra por vuelta del disco (60 flancos) [decimas de mm].
+#define MOT_MGRADOS_FLANCO 3500	///< Milesimas de grado del gripper por flanco de giro ((A - B) / 2).
+								///< 28/11/2026, N20 nuevos: 30 flancos de giro = ~105 grados, medido a ojo
+								///< para los dos lados y sin mover la barra en altura. Con los de menos rpm
+								///< tambien: 20 flancos = ~70 grados (el KY esta a la salida de la caja).
+								///< Con los primeros N20 eran 6. Vale para los dos lados: 28/11/2026, desde
+								///< un frente confirmado, 26 flancos = +90 y 27,5 = -95. Un -105 que parecia
+								///< asimetria era la garra que arrancaba corrida despues del homing.
+#define MOT_DECIMAS_MM_VUELTA 66	///< Avance de la barra por vuelta del disco (60 flancos) [decimas de mm].
+								///< 28/11/2026, N20 de menos rpm: 146 flancos bajaron 16 mm con regla.
+								///< Con los primeros N20 se habia medido 7 mm.
 
 /** Resultado del ultimo movimiento pedido con ext_ir_altura() o ext_ir_giro(). */
 enum {
@@ -24,6 +32,7 @@ extern volatile int32_t mot_pos[2];
 extern int32_t mot_tope;
 extern uint8_t mot_tope_ok;
 extern uint8_t mot_homing;
+extern uint8_t mot_homing_ok;
 extern volatile uint8_t ext_parada;
 extern volatile uint8_t ext_resultado;
 
