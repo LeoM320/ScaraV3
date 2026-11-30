@@ -6,6 +6,7 @@
  * - Datos y lectura de los finales y del PCF8574 (finales_revisar, desde el loop).
  * - Atencion de las paradas (parada_revisar) y comando fin.
  * - Emergencia: seguridad_emergencia() la usan el boton, Modbus y CAN.
+ * - LEDs de estado en P1..P3 del PCF8574 (leds_actualizar, desde el loop).
  * - Watchdog independiente (IWDG).
  */
 #include <stdio.h>
@@ -17,6 +18,8 @@
 #include "consola.h"
 #include "brazo.h"
 #include "extremo.h"
+#include "ciclo.h"
+#include "can.h"
 
 /* ============================================================================ DATOS */
 
@@ -26,10 +29,16 @@
 #define PCF_PERIODO	5		///< Cada cuanto se leen los finales y el PCF8574 [ms].
 #define PCF_FIN_EXT	4		///< Bit del final axial del extremo (P4); el de giro es el siguiente (P5).
 #define PCF_EMERG	7		///< Bit del boton de emergencia (P7, normal abierto a GND: 0 = apretado).
+#define LED_ROJO	2		///< Bit del LED rojo (P2): emergencia.
+#define LED_AMARILLO	1		///< Bit del LED amarillo (P1): este robot tiene el interlock.
+#define LED_AZUL	3		///< Bit del LED azul (P3): ciclo en marcha (parpadea) o parado sin problemas (fijo).
+#define LED_MEDIO_MS	250		///< Medio periodo del parpadeo de los LEDs [ms].
 static const uint8_t fin_pin[2] = {2, 1};	///< Finales de hombro y codo en GPIOB (FinHom PB2, FinCod PB1).
 volatile uint8_t pcf_ok = 0;		///< 1 si el PCF8574 respondio en la ultima lectura.
 volatile uint8_t pcf_int = 0;	///< 1 = el PCF8574 bajo su INT (PA15): leerlo ya.
 static uint32_t pcf_revisado = 0;	///< Ultima lectura del PCF8574 [ms].
+static uint8_t pcf_salida = 0xFF;	///< Ultimo byte escrito al PCF8574 (LEDs activos en bajo,
+									///< entradas siempre en 1).
 static uint32_t fin_revisado = 0;	///< Ultima lectura de los finales de hombro y codo [ms].
 volatile uint8_t ext_fin_crudo[2] = {1, 1};	///< Finales del extremo tal cual el PCF8574
 												///< (1 = pulsado); sin PCF8574, 1. Los filtra ext_vigilar.
@@ -53,6 +62,7 @@ static int pcf_atender(uint8_t v)
 	if (!pcf_ok) {
 		pcf_ok = 1;
 		i2c_escribir(I2C1, PCF_DIR, 0xFF, NULL, 0);
+		pcf_salida = 0xFF;	/* leds_actualizar los vuelve a prender */
 		if (ms > 1000) {
 			enviar("\r\nfin: PCF8574 conectado");
 			aviso = 1;
@@ -290,6 +300,79 @@ void seguridad_emergencia(uint8_t motivo)
 int seguridad_en_emergencia(void)
 {
 	return emerg_boton || emerg_remota;
+}
+
+/* ============================================================================= LEDS */
+
+/**
+ * @brief LEDs de estado en P1 (amarillo), P2 (rojo) y P3 (azul) del PCF8574, activos en bajo
+ *        (el pin en 0 los prende). La llama tareas_fondo() en cada pasada.
+ *
+ * - Azul: parpadea con el ciclo (o una prueba) en marcha; fijo en manual (parado y sin
+ *   problemas); apagado en falla o emergencia.
+ * - Rojo: parpadea mientras hay emergencia (boton o remota); fijo en falla del ciclo.
+ * - Amarillo: parpadea mientras este robot tiene el interlock de la zona.
+ * Todos parpadean con la misma fase (el ms del sistema), asi van sincronizados. Solo se
+ * escribe el PCF8574 cuando cambia algun LED; las entradas (P0, P4..P7) quedan siempre en 1.
+ */
+static uint8_t leds_prueba = 0;	///< 0 = LEDs segun el estado; 1..3 = solo parpadea ese pin (P1..P3); 4 = los tres.
+
+void leds_actualizar(void)
+{
+	if (!pcf_ok) {
+		pcf_salida = 0xFF;		/* al volver el PCF8574 se escriben de nuevo */
+		return;
+	}
+	uint8_t fase = ((ms / LED_MEDIO_MS) & 1) == 0;	/* 1 = medio periodo prendido */
+	if (leds_prueba) {
+		uint8_t m = (leds_prueba == 4) ? ((1 << LED_ROJO) | (1 << LED_AMARILLO) | (1 << LED_AZUL))
+									   : (uint8_t)(1 << leds_prueba);
+		uint8_t v = fase ? (uint8_t)(0xFF & ~m) : 0xFF;
+		if (v != pcf_salida && i2c_escribir(I2C1, PCF_DIR, v, NULL, 0)) {
+			pcf_salida = v;
+		}
+		return;
+	}
+	uint8_t est = ciclo_estado();
+	uint8_t azul = (est == EST_CICLO) ? fase : (est == EST_MANUAL);
+	uint8_t rojo = (est == EST_EMERGENCIA || seguridad_en_emergencia()) ? fase : (est == EST_FALLA);
+	uint8_t amarillo = can_yo.interlock ? fase : 0;
+
+	uint8_t v = 0xFF;
+	if (rojo) {
+		v &= ~(1 << LED_ROJO);
+	}
+	if (amarillo) {
+		v &= ~(1 << LED_AMARILLO);
+	}
+	if (azul) {
+		v &= ~(1 << LED_AZUL);
+	}
+	if (v != pcf_salida && i2c_escribir(I2C1, PCF_DIR, v, NULL, 0)) {
+		pcf_salida = v;
+	}
+}
+
+/**
+ * @brief leds [p1|p2|p3|todos|auto]: prueba de los LEDs de estado. p1..p3 hace parpadear solo
+ *        ese pin del PCF8574 (para ver que color tiene), todos los tres juntos; auto (o sin
+ *        dato) los vuelve a manejar segun el estado.
+ * @param argc cantidad de palabras.
+ * @param argv palabras de la linea.
+ */
+void cmd_leds(int argc, const char *const *argv)
+{
+	static const char *const nombre[] = {"auto", "p1", "p2", "p3", "todos"};
+	if (argc == 2) {
+		for (uint8_t i = 0; i < 5; i++) {
+			if (strcmp(argv[1], nombre[i]) == 0) {
+				leds_prueba = i;
+			}
+		}
+	}
+	char resp[48];
+	snprintf(resp, sizeof(resp), "leds=%s%s\r\n", nombre[leds_prueba], pcf_ok ? "" : " (sin PCF8574)");
+	enviar(resp);
 }
 
 /* ========================================================================= WATCHDOG */

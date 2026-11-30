@@ -92,6 +92,7 @@ int tareas_fondo(void)
 	regs_actualizar();
 	modbus_procesar();
 	aviso |= config_revisar();
+	leds_actualizar();
 	led_latir();
 	watchdog_refrescar();
 	return aviso;

@@ -1,4 +1,4 @@
 {
-  "pcb": {"st_link": "B55B5A1A00000000EE90F301", "que_es": "robot real (PCB)"},
-  "sim": {"st_link": "B55B5A1A00000000DBE7EE01", "que_es": "protoboard que simula el otro robot (imprime 'SCARA v3 SIMULADO')"}
+  "pcb": {"st_link": "B55B5A1A00000000DBE7EE01", "que_es": "robot real (PCB)"},
+  "sim": {"st_link": "B55B5A1A00000000EE90F301", "que_es": "protoboard que simula el otro robot (imprime 'SCARA v3 SIMULADO')"}
 }

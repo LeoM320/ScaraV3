@@ -30,6 +30,8 @@ void seguridad_emergencia(uint8_t motivo);
 int seguridad_en_emergencia(void);
 int finales_revisar(void);
 int parada_revisar(void);
+void leds_actualizar(void);
+void cmd_leds(int argc, const char *const *argv);
 int watchdog_iniciar(void);
 void watchdog_refrescar(void);
 
