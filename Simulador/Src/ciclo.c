@@ -856,6 +856,11 @@ static const char *empezar(void)
  */
 const char *ciclo_arrancar(void)
 {
+	/* La emergencia del pulsador se levanta solo con iniciar ciclo. */
+	if (estado == EST_EMERGENCIA && seguridad_liberar() && !seguridad_en_emergencia()) {
+		estado = EST_MANUAL;
+		enviar("\r\nciclo: emergencia levantada con iniciar ciclo");
+	}
 	const char *error = se_puede_arrancar();
 	if (error != NULL) {
 		return error;
@@ -964,7 +969,6 @@ void cmd_ciclo(int argc, const char *const *argv)
 	if (argc == 2 && strcmp(argv[1], "on") == 0) {
 		error = ciclo_arrancar();
 	} else if (argc == 2 && strcmp(argv[1], "off") == 0) {
-		seguridad_liberar();		/* tambien libera la emergencia enclavada por el boton */
 		ciclo_detener();
 	} else if ((argc == 3 || argc == 5) && strcmp(argv[1], "punto") == 0
 			   && (strcmp(argv[2], "a") == 0 || strcmp(argv[2], "b") == 0)) {

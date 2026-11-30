@@ -101,7 +101,7 @@ dialog .bot{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
   <!-- Mando general (solo HMI): 40006 inicio_ciclo al maestro, que se lo pasa al esclavo por CAN -->
   <span class="hmi gctl">
     <button id="bi" class="ini" title="40006 = 1 en el maestro; el esclavo arranca cuando el maestro se lo manda por CAN">Iniciar ciclo</button>
-    <button id="bd" class="det" title="40006 = 0 en el maestro (también rearma después de una falla y libera la emergencia del pulsador); el esclavo para con él">Detener</button>
+    <button id="bd" class="det" title="40006 = 0 en el maestro (también rearma después de una falla y el esclavo para con él">Detener</button>
     <span id="gmsg" class="mut"></span>
   </span>
   <span class="sp"></span>
@@ -526,17 +526,21 @@ function avisar(id, p, texto) {
 }
 /**
  * Escribe 40006 solo en el maestro: el ciclo lo controla el y se lo pasa al esclavo por CAN
- * (id 0x010: inicio de ciclo / espera). Detener (0) tambien se escribe en el esclavo que este en
- * emergencia: asi se libera la emergencia enclavada por su pulsador.
+ * (id 0x010: inicio de ciclo / espera). Iniciar (1) se escribe antes en el esclavo que este en
+ * emergencia: asi se levanta la emergencia de su pulsador antes de que arranque el maestro.
  */
 function inicio(v, texto) {
-  if (!v) robots.forEach(function (q, i) {
-    if (q.online && q.error == 1 && q.rol != 1) escribir(i + 1, REG_INICIO, 0).catch(function () {});
-  });
-  var m =robots.map(function (q, i) { return q.online && q.rol == 1 ? i + 1 : 0; }).filter(Boolean);
+  var m = robots.map(function (q, i) { return q.online && q.rol == 1 ? i + 1 : 0; }).filter(Boolean);
   if (!m.length) return mensaje('gmsg', 'No hay ningún maestro en línea', 'err');
   if (m.length > 1) return mensaje('gmsg', 'Los dos están como maestro: fijá uno como esclavo', 'err');
-  avisar('gmsg', escribir(m[0], REG_INICIO, v), texto + ' (maestro R' + m[0] + ')').catch(function () {});
+  var antes = Promise.resolve();
+  if (v) robots.forEach(function (q, i) {
+    if (q.online && q.error == 1 && q.rol != 1) antes = antes.then(function () {
+      return escribir(i + 1, REG_INICIO, 1).catch(function () {});
+    });
+  });
+  avisar('gmsg', antes.then(function () { return escribir(m[0], REG_INICIO, v); }),
+    texto + ' (maestro R' + m[0] + ')').catch(function () {});
 }
 $('bi').onclick = function () { inicio(1, 'Iniciar'); };
 $('bd').onclick = function () { inicio(0, 'Detener'); };

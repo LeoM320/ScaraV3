@@ -29,7 +29,6 @@
 #define PCF_PERIODO	5		///< Cada cuanto se leen los finales y el PCF8574 [ms].
 #define PCF_FIN_EXT	4		///< Bit del final axial del extremo (P4); el de giro es el siguiente (P5).
 #define PCF_EMERG	7		///< Bit del boton de emergencia (P7, pulsador a GND: 0 = apretado).
-#define EMERG_LIBERA_MS	2000	///< Pulsado largo del boton que libera la emergencia enclavada [ms].
 #define LED_ROJO	2		///< Bit del LED rojo (P2): emergencia.
 #define LED_AMARILLO	1		///< Bit del LED amarillo (P1): este robot tiene el interlock.
 #define LED_AZUL	3		///< Bit del LED azul (P3): ciclo en marcha (parpadea) o parado sin problemas (fijo).
@@ -50,8 +49,6 @@ uint8_t fin_alto[2] = {0, 0};		///< Lecturas seguidas con el final en 1 estando 
 volatile uint8_t parada = 0;	///< Parada de emergencia sin avisar (PARADA_*, seguridad.h).
 uint8_t emerg_boton = 0;		///< 1 = emergencia enclavada por el boton (hasta liberarla).
 static uint8_t boton_apretado = 0;	///< 1 mientras el pulsador de emergencia esta apretado.
-static uint32_t boton_desde = 0;	///< Desde cuando [ms] esta apretado el pulsador.
-static uint8_t boton_soltado = 0;	///< 1 si se solto el pulsador despues de enclavar la emergencia.
 
 /**
  * @brief Atiende una lectura buena del PCF8574: si recien aparece pone todos sus pines en 1
@@ -74,26 +71,14 @@ static int pcf_atender(uint8_t v)
 	}
 
 	/* Boton de emergencia (pulsador): un toque la enclava (corta servos y motores y avisa).
-	 * Se libera soltandolo y volviendo a apretarlo EMERG_LIBERA_MS, o desde la HMI
-	 * (inicio_ciclo = 0) o la consola (ciclo off): seguridad_liberar(). Mientras este
-	 * enclavada, los servos no se pueden volver a encender. */
+	 * Se levanta solo con iniciar ciclo (inicio_ciclo = 1 o "ciclo on"): seguridad_liberar().
+	 * Mientras este enclavada, los servos no se pueden volver a encender. */
 	uint8_t apretado = (v & (1 << PCF_EMERG)) == 0;
-	if (apretado && !boton_apretado) {
-		boton_desde = ms;
-		if (!emerg_boton) {
-			emerg_boton = 1;
-			boton_soltado = 0;
-			seguridad_emergencia(PARADA_BOTON);
-		}
-	}
-	if (!apretado && emerg_boton) {
-		boton_soltado = 1;
+	if (apretado && !boton_apretado && !emerg_boton) {
+		emerg_boton = 1;
+		seguridad_emergencia(PARADA_BOTON);
 	}
 	boton_apretado = apretado;
-	if (emerg_boton && apretado && boton_soltado && (uint32_t)(ms - boton_desde) >= EMERG_LIBERA_MS) {
-		emerg_boton = 0;			/* pulsado largo: liberada (ciclo pasa a manual y avisa) */
-		boton_soltado = 0;
-	}
 	if (emerg_boton) {
 		TIM3->CCER &= ~SERVOS_CCER;
 	}
@@ -142,7 +127,7 @@ int finales_revisar(void)
 			ext_fin_crudo[0] = ext_fin_crudo[1] = 1;
 			if (pcf_ok) {
 				pcf_ok = 0;
-				boton_apretado = 0;		/* una emergencia enclavada sigue: se libera desde la HMI */
+				boton_apretado = 0;		/* una emergencia enclavada sigue: se levanta con iniciar ciclo */
 				enviar("\r\nfin: el PCF8574 no responde; sin boton de emergencia ni finales del extremo");
 				aviso = 1;
 			}
@@ -309,8 +294,8 @@ void seguridad_emergencia(uint8_t motivo)
 }
 
 /**
- * @brief Libera la emergencia enclavada por el boton (la llaman inicio_ciclo = 0 por Modbus y
- *        "ciclo off"). No la libera si el pulsador sigue apretado.
+ * @brief Libera la emergencia enclavada por el boton (la llama iniciar ciclo: inicio_ciclo = 1
+ *        por Modbus o "ciclo on"). No la libera si el pulsador sigue apretado.
  * @return 1 si habia una emergencia del boton y se libero; 0 si no habia o no se pudo.
  */
 int seguridad_liberar(void)
@@ -319,7 +304,6 @@ int seguridad_liberar(void)
 		return 0;
 	}
 	emerg_boton = 0;
-	boton_soltado = 0;
 	return 1;
 }
 
